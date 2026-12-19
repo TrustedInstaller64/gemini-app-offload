@@ -2,6 +2,15 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-19
+
+### 修复（基于 macOS 真机 `Gemini.app` 端到端实测）
+- **排除 Mini Chat (`AXDialog`) 混入标准窗口与侧边栏任务窗分流**：`getStandardWindows` 严格限定 `AXStandardWindow`，防止无侧边栏迷你浮窗误用或误关标准窗；新增 `hasSidebarCapability` 与 `ensureSidebarWindow`，使 `prepare-task-pool`、`dispatch-task-slot` 与 `poll-task-slot` 始终定位带侧边栏的完整主窗口。
+- **无痕临时对话精准激活与后台菜单路由**：新增 `setAppMainWindowQuietly`（应用内 `kAXMainAttribute` 不抢前台焦点）与 `activateFreshTemporaryChat`（优先直点目标窗口内 `tempChat_button`），杜绝后台多窗口菜单串台与临时对话落入历史记录。
+- **`copy-button` 回答完成铁锚点、噪声剔除与跨轮防串台**：以内容区 `copy-button` 新增计数作为回答完成真信号，默认采集 `AXStaticText` 排除用户提问 `AXHeading`、窗口对话标题与底部免责声明，移除误杀模板化回答的 `promptTrimmed.contains` 子串过滤；新增 `extractLatestAssistantTurn` 保证在检测到新提问头后绝不回退抓取上一轮历史片段。
+- **服务端回合错误卡片（如 `1076`）自愈解锁与精准诊断**：新增 `inspectFailedTurnError` 检测 `chat.failedTurnErrorView`，在 `dispatch-task-slot` 确认非工具确认卡时自动点“返回”清理上一轮遗留报错卡片解除槽位死锁，在 `poll-task-slot` 与 `run-temp-chat` 返回 `code=18` 透传服务端真实错误（避免误报安全门禁拦截），并在 `prepare-task-pool` 支持可选 `--model` 与报错换模重试清理。
+- **共享二进制最低版本门禁 & MCP 长连接收尾**：`SubagentsBridge.probe_ax_binary_capabilities` 校验兄弟二进制版本 `>= 1.1.0`；`bin/gemini-offload-mcp` EOF 工作线程收敛超时放宽至 `300s`。
+
 ## [1.0.0] - 2026-12-19
 
 ### 新增

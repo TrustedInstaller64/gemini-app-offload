@@ -34,6 +34,15 @@ REQUIRED_AX_SUBCOMMANDS = (
     "test-model-match",
 )
 
+MIN_SHARED_AX_VERSION = (1, 1, 0)
+
+
+def _parse_semver(raw: str) -> Tuple[int, int, int]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw or "")
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
 _READONLY_TOOLS = {
     "list_dir",
     "view_file",
@@ -150,12 +159,18 @@ def resolve_offload_state_dir(settings: Optional[Dict[str, Any]] = None) -> Path
 
 
 def probe_ax_binary_capabilities(ax_bin: Path) -> Dict[str, Any]:
-    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令。"""
+    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令且满足最低版本要求（>= 1.1.0）。"""
     if not ax_bin.is_file() or not os.access(str(ax_bin), os.X_OK):
         return {"compatible": False, "missing": list(REQUIRED_AX_SUBCOMMANDS), "reason": "binary_missing_or_not_executable"}
     try:
-        cp = subprocess.run(
+        cp_help = subprocess.run(
             [str(ax_bin), "--help"],
+            text=True,
+            capture_output=True,
+            timeout=5.0,
+        )
+        cp_ver = subprocess.run(
+            [str(ax_bin), "--version"],
             text=True,
             capture_output=True,
             timeout=5.0,
@@ -163,10 +178,29 @@ def probe_ax_binary_capabilities(ax_bin: Path) -> Dict[str, Any]:
     except Exception as exc:
         return {"compatible": False, "missing": list(REQUIRED_AX_SUBCOMMANDS), "reason": f"probe_error:{exc}"}
 
-    output = f"{cp.stdout or ''}\n{cp.stderr or ''}"
+    output = f"{cp_help.stdout or ''}\n{cp_help.stderr or ''}"
     missing = [sub for sub in REQUIRED_AX_SUBCOMMANDS if sub not in output]
+
+    ver_str = ""
+    raw_ver = (cp_ver.stdout or "").strip()
+    if raw_ver:
+        for ln in reversed(raw_ver.splitlines()):
+            s = ln.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    ver_str = str(json.loads(s).get("version") or "")
+                    break
+                except json.JSONDecodeError:
+                    pass
+    if not ver_str:
+        ver_str = raw_ver
+    ver_tuple = _parse_semver(ver_str)
+    version_ok = (cp_ver.returncode == 0) and (ver_tuple >= MIN_SHARED_AX_VERSION)
+    compatible = (cp_help.returncode == 0) and (not missing) and version_ok
     return {
-        "compatible": cp.returncode == 0 and not missing,
+        "compatible": compatible,
+        "version": ver_str or "0.0.0",
+        "version_ok": version_ok,
         "missing": missing,
     }
 

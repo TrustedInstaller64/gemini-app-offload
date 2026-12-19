@@ -1077,7 +1077,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "rules_registered": len(RULES_BY_ID),
             "ax_binary_source": self.ax_binary_source,
             "ax_helper": ax_info,

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from lib.offload_engine import OffloadEngine
 from lib.schema_cleaner import validate_mcp_tools_schema
 from lib.subagents_bridge import SubagentsBridge
 
@@ -298,13 +299,17 @@ class TestMcpCliAndBridge(unittest.TestCase):
             bundled.write_text("#!/bin/sh\necho bundled\n", encoding="utf-8")
             bundled.chmod(0o755)
 
-            # 1. 旧版 gemini-ax-subagent（缺少 run-deep-research / run-canvas）必须自动回退 bundled
+            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.1.0）必须自动回退 bundled
             old_sub = root / "old-subagents"
             (old_sub / "bin").mkdir(parents=True)
             (old_sub / "lib").mkdir(parents=True)
             (old_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             old_bin = old_sub / "bin" / "gemini-ax-subagent"
-            old_bin.write_text("#!/bin/sh\necho 'usage: check run-temp-chat dispatch-task-slot poll-task-slot'\n", encoding="utf-8")
+            old_bin.write_text(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.0.0\"}'; exit 0; fi\n"
+                "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
+                encoding="utf-8",
+            )
             old_bin.chmod(0o755)
 
             old_bridge = SubagentsBridge(shared_state_dir=root / "s1", subagents_dir=old_sub)
@@ -313,14 +318,15 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(src_old, "bundled_offload")
             self.assertEqual(chosen_old, bundled)
 
-            # 2. 新版升级后 gemini-ax-subagent（含全部 6 项必需子命令）必须优先共享复用
+            # 2. 新版升级后 gemini-ax-subagent（>= 1.1.0 且含全部 6 项必需子命令）必须优先共享复用
             new_sub = root / "new-subagents"
             (new_sub / "bin").mkdir(parents=True)
             (new_sub / "lib").mkdir(parents=True)
             (new_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             new_bin = new_sub / "bin" / "gemini-ax-subagent"
             new_bin.write_text(
-                "#!/bin/sh\necho 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.1.0\"}'; exit 0; fi\n"
+                "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
             new_bin.chmod(0o755)
@@ -337,6 +343,49 @@ class TestMcpCliAndBridge(unittest.TestCase):
             chosen_off, src_off = new_bridge.resolve_preferred_ax_bin(bundled, prefer_shared=False)
             self.assertEqual(src_off, "bundled_offload")
             self.assertEqual(chosen_off, bundled)
+
+    def test_readonly_task_slot_propagates_server_turn_error_and_releases_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared = root / "shared"
+            offload = root / "offload"
+            ws = root / "workspace"
+            ws.mkdir(parents=True)
+            bridge = SubagentsBridge(shared_state_dir=shared)
+            bridge.save_task_pool(str(ws), ["sidebar.conversation.c_test1076"])
+
+            class _FakeAx:
+                def dispatch_task_slot(self, conv_id, prompt_file, model_candidates, auto_launch=True):
+                    return {
+                        "ok": True,
+                        "conv_id": conv_id,
+                        "last_assistant_text": "OK",
+                    }
+
+                def poll_task_slot(self, conv_id, approve_verified_card=False, expected_card_sha256=""):
+                    return {
+                        "ok": False,
+                        "code": 18,
+                        "conv_id": conv_id,
+                        "error": "Gemini.app 服务端回合错误: 无法连接到 Gemini。请稍后重试。（1076）",
+                    }
+
+            engine = OffloadEngine(
+                ax_backend=_FakeAx(),
+                bridge=bridge,
+                offload_state_dir=offload,
+                sleep_fn=lambda _s: None,
+            )
+            res = engine.execute_offload(
+                prompt="分析构建报错日志",
+                rule_id="R06",
+                workspace_dir=str(ws),
+                timeout_sec=30.0,
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn("1076", res.get("error", ""))
+            self.assertNotEqual(res.get("status"), "blocked_by_readonly_safety_gate")
+            self.assertEqual(bridge.load_active_leases(), {})
 
 
 if __name__ == "__main__":

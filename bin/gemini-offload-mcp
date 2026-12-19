@@ -27,7 +27,7 @@ from lib.router import classify_task, evaluate_deep_research_boundary, evaluate_
 from lib.schema_cleaner import sanitize_tools, validate_mcp_tools_schema  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "gemini-app-offload", "version": "1.0.0"}
+SERVER_INFO = {"name": "gemini-app-offload", "version": "1.1.0"}
 
 RAW_TOOLS: List[Dict[str, Any]] = [
     {
@@ -395,11 +395,11 @@ class StdioMcpServer:
             if isinstance(req, dict):
                 self.handle_request(req)
 
-        # EOF 退出前等待活跃工作线程完成，防止管道单次请求丢包
+        # EOF 退出前等待活跃工作线程完成，防止管道单次长推理请求被提前截断
         with self._workers_lock:
             pending = list(self._workers)
         for th in pending:
-            th.join(timeout=30.0)
+            th.join(timeout=300.0)
 
 
 def main() -> None:
