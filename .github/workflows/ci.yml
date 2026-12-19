@@ -1,0 +1,79 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - name: Checkout SHA-256 repository
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO_SLUG: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init --object-format=sha256 -b main .
+          git remote add origin "${SERVER_URL}/${REPO_SLUG}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+          echo "::add-mask::${AUTH_B64}"
+          git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              -c protocol.version=2 \
+              fetch --no-tags --prune --depth=1 origin "+${TARGET_SHA}:refs/remotes/origin/ci"
+          unset AUTH_B64 GH_TOKEN
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+          git rev-parse HEAD
+
+      - name: Compile Swift AX Helper (-O -warnings-as-errors)
+        run: |
+          swiftc -O -warnings-as-errors \
+            -framework Cocoa -framework ApplicationServices \
+            src/ax_offload_helper.swift -o /tmp/gemini-ax-offload-ci
+          /tmp/gemini-ax-offload-ci --version
+          /tmp/gemini-ax-offload-ci --help | grep -q 'run-deep-research'
+          /tmp/gemini-ax-offload-ci --help | grep -q 'run-canvas'
+          /tmp/gemini-ax-offload-ci test-model-match --actual "Carbon 高" --target "Carbon" | grep -q '"model_matched":false'
+          /tmp/gemini-ax-offload-ci test-model-match --actual "Carbon 高" --target "Carbon High" | grep -q '"model_matched":true'
+          /tmp/gemini-ax-offload-ci test-model-match --actual "Carbon 高" --target "Carbon" --task-mode | grep -q '"model_matched":true'
+          /tmp/gemini-ax-offload-ci test-model-match --actual "Neon 高" --target "Neon" | grep -q '"model_matched":false'
+          /tmp/gemini-ax-offload-ci test-model-match --actual "Neon 高" --target "Neon High" | grep -q '"model_matched":true'
+          rm -f /tmp/gemini-ax-offload-ci
+
+      - name: Run Python unit tests (macOS system /usr/bin/python3)
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Smoke test /deep-research PreToolUse hook
+        run: |
+          echo '{"hookEventName":"PreToolUse","toolName":"run_workflow","toolInput":{"ScriptPath":"/tmp/skills/deep-research/scripts/deep_research.py","Args":{"question":"对比开源向量数据库 Milvus 与 Qdrant 的最新架构演进"}}}' \
+            | /usr/bin/python3 hooks/pre_tool_guard.py | grep -q '"decision": "deny"'
+          echo '{"hookEventName":"PreToolUse","toolName":"run_workflow","toolInput":{"ScriptPath":"/tmp/skills/deep-research/scripts/deep_research.py","Args":{"question":"排查当前工作区 ./src/auth.py 私有仓 Sentry 告警"}}}' \
+            | /usr/bin/python3 hooks/pre_tool_guard.py | grep -q '"decision": "allow"'
+          echo '{"hookEventName":"PreToolUse","toolName":"run_workflow","toolInput":{"ScriptPath":"/tmp/skills/deep-research/scripts/deep_research.py","Args":{"question":"对比 Milvus 与 Qdrant","force_local":true}}}' \
+            | /usr/bin/python3 hooks/pre_tool_guard.py | grep -q '"decision": "allow"'
+
+      - name: Shell syntax, install/uninstall guard & doctor CI smoke
+        run: |
+          bash -n install.sh uninstall.sh scripts/setup.sh scripts/doctor.sh
+          bash install.sh --dry-run
+          bash uninstall.sh --dry-run
+          ! bash install.sh --dry-run --target "$HOME"
+          ! bash install.sh --dry-run --target "$HOME/.gemini/config/plugins"
+          ! bash uninstall.sh --dry-run --target "/"
+          NONEMPTY_TMP="$(mktemp -d)"
+          touch "${NONEMPTY_TMP}/keep.txt"
+          ! bash install.sh --dry-run --target "${NONEMPTY_TMP}"
+          rm -rf "${NONEMPTY_TMP}"
+          bash scripts/doctor.sh --ci-smoke
+
+      - name: Release privacy, binary & MCP schema audit
+        run: /usr/bin/python3 scripts/release_audit.py

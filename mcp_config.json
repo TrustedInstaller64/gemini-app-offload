@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "offload": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "if [ -x /usr/bin/python3 ]; then exec /usr/bin/python3 \"$0\"; fi; exec python3 \"$0\"",
+        "${PLUGIN_ROOT}/bin/gemini-offload-mcp"
+      ]
+    }
+  }
+}

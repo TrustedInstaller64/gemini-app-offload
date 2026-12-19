@@ -1,0 +1,29 @@
+{
+  "shared_state_dir": "~/.cache/gemini-app-subagents",
+  "offload_state_dir": "~/.cache/gemini-app-offload",
+  "local_override_path": "~/.config/gemini-app-offload/local.json",
+  "prefer_shared_subagents_ax_helper": true,
+  "auto_launch_gemini_app": true,
+  "max_concurrency": 6,
+  "default_timeout_sec": 300,
+  "deep_research_timeout_sec": 900,
+  "rate_limit_backoff_seconds": [5, 15, 45],
+  "quota_fallback_micro_token_ceiling": 2000,
+  "review_max_diff_lines": 300,
+  "math_crosscheck": {
+    "default_ssh_host": "",
+    "remote_shell": "cmd",
+    "matlab_cmd": "matlab -batch",
+    "small_scale_max_dim": 16,
+    "small_scale_max_steps": 50,
+    "rtol_threshold": 1e-6,
+    "max_repair_rounds": 2,
+    "step_timeout_sec": 180,
+    "max_stdout_bytes": 65536
+  },
+  "hallucination_guards": {
+    "china_law_kb_script": "~/.gemini/config/china-law-kb/query_cn_law.py",
+    "require_verified_law_articles": true,
+    "forbid_unverified_doi_fabrication": true
+  }
+}

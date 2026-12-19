@@ -1,0 +1,18 @@
+# Compiled native helper binary (built locally by install.sh / scripts/setup.sh)
+bin/gemini-ax-offload
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local private overrides & artifacts
+config/local.json
+*.skill
+*.bak
+*.tmp
+*.log
+.DS_Store
+.coverage
+htmlcov/

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'if [ -x /usr/bin/python3 ]; then exec /usr/bin/python3 \"$0\"; fi; exec python3 \"$0\"' ./hooks/pre_tool_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

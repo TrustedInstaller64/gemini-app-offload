@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Gemini App 智能省额度分流器 · 并发非阻塞 stdio MCP Server（JSON-RPC 2.0，零第三方依赖）。
+
+暴露 6 个扁平化 Schema 工具：
+1. offload_route_decide
+2. offload_execute
+3. offload_deep_research
+4. offload_review
+5. offload_math_crosscheck
+6. offload_status
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from lib.offload_engine import OffloadEngine  # noqa: E402
+from lib.router import classify_task, evaluate_deep_research_boundary, evaluate_review_tier  # noqa: E402
+from lib.schema_cleaner import sanitize_tools, validate_mcp_tools_schema  # noqa: E402
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "gemini-app-offload", "version": "1.0.0"}
+
+RAW_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "offload_route_decide",
+        "description": "零开销判定任务归属（#01~#30 分流规则或留 Antigravity 本地），返回推荐通道、精确思考档位与本地保留边界。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_text": {"type": "string", "description": "待判定的任务描述或用户请求原文"},
+                "task_hint": {"type": "string", "description": "可选场景提示（如 review / deep-research / math / canvas）"},
+                "diff_lines": {"type": "integer", "description": "可选 Diff 行数（用于校验 <=300 行小 Diff 边界）"},
+                "has_images": {"type": "boolean", "description": "是否包含截图/图片待审计或 OCR"},
+                "file_paths": {
+                    "type": "array",
+                    "description": "可选涉及的本地文件路径列表",
+                    "items": {"type": "string"},
+                },
+                "force_rule": {"type": "string", "description": "可选显式指定规则号（如 R02、R23、R29）"},
+            },
+            "required": ["task_text"],
+        },
+    },
+    {
+        "name": "offload_execute",
+        "description": "通用分流执行器：按规则 #06~#30 调度本机 Gemini.app（临时对话/双段流水线/6路逆向批量还原/Canvas 源码提取/只读任务槽位），内置 #28/#29 防幻觉与护额回退。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "发往 Gemini.app 的完整任务指令"},
+                "rule_id": {"type": "string", "description": "可选指定规则号（如 R07/R15/R18/R23/R24/R28/R29），留空自动分类"},
+                "task_hint": {"type": "string", "description": "可选分类辅助关键词"},
+                "workspace_dir": {"type": "string", "description": "可选只读任务工作区目录绝对路径"},
+                "file_paths": {
+                    "type": "array",
+                    "description": "可选只读目标文件列表（如大 PDF、截图、JSONL 日志）",
+                    "items": {"type": "string"},
+                },
+                "has_images": {"type": "boolean", "description": "是否含图片走只读纯文本 OCR/防丑中转"},
+                "batch_items": {
+                    "type": "array",
+                    "description": "规则 #15 逆向伪代码批量切片数组（最多 6 路并发）",
+                    "items": {"type": "string"},
+                },
+                "verified_law_articles": {"type": "string", "description": "规则 #29 涉中国法条时经本地离线法条库核验的原文"},
+                "law_query_keywords": {"type": "string", "description": "规则 #29 自动检索本地离线中国法条库的关键词"},
+                "verified_metadata_provided": {"type": "boolean", "description": "规则 #28 是否已由本地学术接口核验元数据"},
+                "prefer_code": {"type": "boolean", "description": "规则 #23 Canvas 模式是否优先切代码视图提取源码（默认 true）"},
+                "timeout_sec": {"type": "integer", "description": "单次执行超时秒数（默认 300）"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "offload_deep_research",
+        "description": "规则 #01/#02/#03 公网深度调研分流器：自动校验四项本地耦合边界，纯公网课题走 Gemini.app 原生 Deep Research（plan/confirm/auto + Canvas）或 6 路正反双盲证伪。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "深度调研问题或主题"},
+                "strategy": {
+                    "type": "string",
+                    "enum": ["auto", "native", "dual_blind"],
+                    "description": "auto 自动判定；native 走原生 Deep Research；dual_blind 走 6 路正反双盲证伪",
+                },
+                "phase": {
+                    "type": "string",
+                    "enum": ["auto", "plan", "confirm"],
+                    "description": "native 模式阶段：plan 仅生成研究计划供核对；confirm 按 conv_id 开跑；auto 一键完成",
+                },
+                "conv_id": {"type": "string", "description": "phase=confirm 时传入的会话标识符"},
+                "edit_plan_prompt": {"type": "string", "description": "phase=confirm 时可选传入的计划修订指令"},
+                "claims": {
+                    "type": "array",
+                    "description": "dual_blind 模式下显式待核验的核心命题列表（最多 3 条，拆为 6 路正反核验）",
+                    "items": {"type": "string"},
+                },
+                "force_local": {"type": "boolean", "description": "设为 true 则明确拒绝分流并返回留本地指引"},
+                "timeout_sec": {"type": "integer", "description": "最长等待秒数（默认 900）"},
+            },
+            "required": ["topic"],
+        },
+    },
+    {
+        "name": "offload_review",
+        "description": "规则 #04/#05 代码预审与架构挑刺器：强制校验四级审查边界（<=300 行走 3 路 Carbon High 防过度审查集群；跨文件走只读预筛；合入终审硬拦截回 AGY code-reviewer）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "待审查的架构设计方案、自包含小 Diff 或预筛说明"},
+                "stage": {
+                    "type": "string",
+                    "enum": ["plan_critique", "small_diff", "mid_dev_prescreen", "final", "pre_merge", "heavy_refactor"],
+                    "description": "审查阶段：仅前 3 种允许分流，后 3 种将硬拦截留在 AGY 本地",
+                },
+                "diff_lines": {"type": "integer", "description": "显式 Diff 行数（超过 300 行拒绝走临时对话盲审）"},
+                "cross_file_navigation": {"type": "boolean", "description": "是否需跨本地多文件只读翻阅（命中走规则 #05）"},
+                "is_merge_gate": {"type": "boolean", "description": "是否为合入 main 终审门禁（true 必留本地）"},
+                "is_heavy_refactor": {"type": "boolean", "description": "是否为重型跨模块重构（true 必留本地 16 路集群）"},
+                "workspace_dir": {"type": "string", "description": "跨文件预筛时的只读仓库目录路径"},
+                "timeout_sec": {"type": "integer", "description": "超时秒数（默认 300）"},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "offload_math_crosscheck",
+        "description": "规则 #16 CoreAI / 大型数学异构双轨盲拍对拍器：物理隔离轨道 A 源码、强制小尺度 rtol<=1e-6 与超时/最多 2 轮纠偏/输出字节三重熔断。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "problem_spec": {"type": "string", "description": "纯数学问题定义、边界条件与输出 JSON 契约（严禁粘贴轨道 A 源码）"},
+                "small_scale_params": {
+                    "type": "object",
+                    "description": "小尺度验证参数对象（强制 dim<=16, steps<=50）",
+                },
+                "track_a_result": {
+                    "type": "object",
+                    "description": "可选已算好的轨道 A 基准数值 JSON 对象",
+                },
+                "track_a_python_code": {"type": "string", "description": "可选轨道 A Python 基准脚本（将在本地或 SSH 节点运行，绝不发给 Gemini）"},
+                "track_a_matlab_code": {"type": "string", "description": "可选轨道 A MATLAB 表达式（通过 matlab -batch 执行，绝不发给 Gemini）"},
+                "ssh_host": {"type": "string", "description": "可选覆盖轨道 A 远端 SSH 主机别名（留空按环境变量与 local.json 解析）"},
+                "rtol": {"type": "number", "description": "相对误差容限（默认 1e-6）"},
+                "max_repair_rounds": {"type": "integer", "description": "最大纠偏轮数（硬上限 2）"},
+                "step_timeout_sec": {"type": "integer", "description": "单步超时秒数（默认 180）"},
+            },
+            "required": ["problem_spec", "small_scale_params"],
+        },
+    },
+    {
+        "name": "offload_status",
+        "description": "查询 Gemini.app AX 健康度、与 gemini-app-subagents 共享锁/槽位桥接状态、累计节省 Antigravity Token 账本。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "check_ax": {"type": "boolean", "description": "是否实机探测 Gemini.app AX 健康度（默认 true）"},
+            },
+        },
+    },
+]
+
+CLEAN_TOOLS: List[Dict[str, Any]] = sanitize_tools(RAW_TOOLS)
+
+
+class StdioMcpServer:
+    """并发非阻塞 JSON-RPC 2.0 MCP Server（兼容单行 JSON 与 Content-Length 帧）。"""
+
+    def __init__(self, engine: OffloadEngine) -> None:
+        self.engine = engine
+        self._write_lock = threading.Lock()
+        self._workers: List[threading.Thread] = []
+        self._workers_lock = threading.Lock()
+        self._use_content_length = False
+
+    def _emit(self, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False)
+        with self._write_lock:
+            if self._use_content_length:
+                raw = body.encode("utf-8")
+                header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+                sys.stdout.buffer.write(header + raw)
+                sys.stdout.buffer.flush()
+            else:
+                sys.stdout.write(body + "\n")
+                sys.stdout.flush()
+
+    def _send_result(self, req_id: Any, result: Dict[str, Any]) -> None:
+        self._emit({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _send_error(self, req_id: Any, code: int, message: str) -> None:
+        self._emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    @staticmethod
+    def _as_int(val: Any, default: int = 0) -> int:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+        if val is None:
+            return default
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return default
+
+    def _handle_tool_call(self, req_id: Any, params: Dict[str, Any]) -> None:
+        name = str(params.get("name") or "").strip()
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            self._send_error(req_id, -32602, "arguments 必须为对象")
+            return
+
+        try:
+            if name == "offload_route_decide":
+                task_text = str(args.get("task_text") or "")
+                res = classify_task(
+                    task_text=task_text,
+                    task_hint=str(args.get("task_hint") or ""),
+                    diff_lines=self._as_int(args.get("diff_lines"), 0),
+                    has_images=bool(args.get("has_images", False)),
+                    file_paths=args.get("file_paths") if isinstance(args.get("file_paths"), list) else None,
+                    force_rule=str(args.get("force_rule") or ""),
+                )
+                res["ok"] = True
+                if res.get("rule_id") in ("R01", "R02", "R03"):
+                    res["deep_research_boundary"] = evaluate_deep_research_boundary(task_text)
+                if res.get("rule_id") in ("R04", "R05"):
+                    res["review_tier"] = evaluate_review_tier(
+                        stage="mid_dev_prescreen" if res.get("rule_id") == "R05" else "small_diff",
+                        diff_lines=self._as_int(args.get("diff_lines"), 0),
+                    )
+            elif name == "offload_execute":
+                res = self.engine.execute_offload(
+                    prompt=str(args.get("prompt") or ""),
+                    rule_id=str(args.get("rule_id") or ""),
+                    task_hint=str(args.get("task_hint") or ""),
+                    workspace_dir=str(args.get("workspace_dir") or ""),
+                    file_paths=args.get("file_paths") if isinstance(args.get("file_paths"), list) else None,
+                    has_images=bool(args.get("has_images", False)),
+                    batch_items=args.get("batch_items") if isinstance(args.get("batch_items"), list) else None,
+                    verified_law_articles=str(args.get("verified_law_articles") or ""),
+                    law_query_keywords=str(args.get("law_query_keywords") or ""),
+                    verified_metadata_provided=bool(args.get("verified_metadata_provided", False)),
+                    prefer_code=bool(args.get("prefer_code", True)),
+                    timeout_sec=self._as_float(args.get("timeout_sec"), None),
+                )
+            elif name == "offload_deep_research":
+                res = self.engine.execute_deep_research(
+                    topic=str(args.get("topic") or ""),
+                    strategy=str(args.get("strategy") or "auto"),
+                    phase=str(args.get("phase") or "auto"),
+                    conv_id=str(args.get("conv_id") or ""),
+                    edit_plan_prompt=str(args.get("edit_plan_prompt") or ""),
+                    claims=args.get("claims") if isinstance(args.get("claims"), list) else None,
+                    force_local=bool(args.get("force_local", False)),
+                    timeout_sec=self._as_float(args.get("timeout_sec"), None),
+                )
+            elif name == "offload_review":
+                res = self.engine.execute_review(
+                    content=str(args.get("content") or ""),
+                    stage=str(args.get("stage") or "small_diff"),
+                    diff_lines=self._as_int(args.get("diff_lines"), 0),
+                    cross_file_navigation=bool(args.get("cross_file_navigation", False)),
+                    is_merge_gate=bool(args.get("is_merge_gate", False)),
+                    is_heavy_refactor=bool(args.get("is_heavy_refactor", False)),
+                    workspace_dir=str(args.get("workspace_dir") or ""),
+                    timeout_sec=self._as_float(args.get("timeout_sec"), None),
+                )
+            elif name == "offload_math_crosscheck":
+                params_obj = args.get("small_scale_params")
+                if not isinstance(params_obj, dict):
+                    params_obj = {}
+                res = self.engine.execute_math_crosscheck(
+                    problem_spec=str(args.get("problem_spec") or ""),
+                    small_scale_params=params_obj,
+                    track_a_result=args.get("track_a_result") if isinstance(args.get("track_a_result"), dict) else None,
+                    track_a_python_code=str(args.get("track_a_python_code") or ""),
+                    track_a_matlab_code=str(args.get("track_a_matlab_code") or ""),
+                    ssh_host=str(args.get("ssh_host") or ""),
+                    rtol=self._as_float(args.get("rtol"), None),
+                    max_repair_rounds=self._as_int(args.get("max_repair_rounds"), 2) if args.get("max_repair_rounds") is not None else None,
+                    step_timeout_sec=self._as_int(args.get("step_timeout_sec"), 180) if args.get("step_timeout_sec") is not None else None,
+                )
+            elif name == "offload_status":
+                res = self.engine.get_status(check_ax=bool(args.get("check_ax", True)))
+            else:
+                self._send_error(req_id, -32601, f"未知工具: {name}")
+                return
+
+            is_err = not bool(res.get("ok", False))
+            self._send_result(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                    "isError": is_err,
+                },
+            )
+        except Exception as exc:
+            self._send_result(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            )
+
+    def handle_request(self, req: Dict[str, Any]) -> None:
+        method = req.get("method")
+        req_id = req.get("id")
+        params = req.get("params") or {}
+
+        if method == "notifications/initialized" or req_id is None:
+            return
+        if method == "initialize":
+            self._send_result(
+                req_id,
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            )
+            return
+        if method == "ping":
+            self._send_result(req_id, {})
+            return
+        if method == "tools/list":
+            self._send_result(req_id, {"tools": CLEAN_TOOLS})
+            return
+        if method == "tools/call":
+            th = threading.Thread(target=self._handle_tool_call, args=(req_id, params), daemon=True)
+            with self._workers_lock:
+                self._workers = [w for w in self._workers if w.is_alive()]
+                self._workers.append(th)
+            th.start()
+            return
+
+        self._send_error(req_id, -32601, f"不支持的方法: {method}")
+
+    def _read_next_message(self) -> Optional[str]:
+        buf = sys.stdin.buffer
+        while True:
+            line = buf.readline()
+            if not line:
+                return None
+            stripped = line.strip()
+            if not stripped:
+                continue
+            low = stripped.lower()
+            if low.startswith(b"content-length:"):
+                self._use_content_length = True
+                try:
+                    length = int(stripped.split(b":", 1)[1].strip())
+                except ValueError:
+                    continue
+                # 跳过其余 header 直至空行
+                while True:
+                    hdr = buf.readline()
+                    if not hdr or hdr in (b"\r\n", b"\n"):
+                        break
+                payload_bytes = buf.read(length)
+                if not payload_bytes:
+                    return None
+                return payload_bytes.decode("utf-8", errors="replace")
+            return stripped.decode("utf-8", errors="replace")
+
+    def serve_forever(self) -> None:
+        schema_errs = validate_mcp_tools_schema(CLEAN_TOOLS)
+        if schema_errs:
+            sys.stderr.write(f"[FATAL] MCP Schema 校验未通过: {schema_errs}\n")
+            sys.exit(2)
+
+        while True:
+            raw = self._read_next_message()
+            if raw is None:
+                break
+            try:
+                req = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self._send_error(None, -32700, f"JSON 解析错误: {exc}")
+                continue
+            if isinstance(req, dict):
+                self.handle_request(req)
+
+        # EOF 退出前等待活跃工作线程完成，防止管道单次请求丢包
+        with self._workers_lock:
+            pending = list(self._workers)
+        for th in pending:
+            th.join(timeout=30.0)
+
+
+def main() -> None:
+    engine = OffloadEngine()
+    StdioMcpServer(engine).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

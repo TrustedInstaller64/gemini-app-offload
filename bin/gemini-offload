@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""gemini-app-offload 同构本地命令行工具（CLI）。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from lib.offload_engine import OffloadEngine  # noqa: E402
+from lib.router import classify_task  # noqa: E402
+from lib.rules_catalog import RULES_LIST  # noqa: E402
+
+
+def _emit(obj: Dict[str, Any]) -> int:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    return 0 if obj.get("ok", True) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gemini-offload", description="Antigravity -> Gemini.app 智能省额度分流器 CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_dec = sub.add_parser("decide", help="零开销判定任务所属分流规则（#01~#30）")
+    p_dec.add_argument("task_text", help="任务描述文本")
+    p_dec.add_argument("--hint", default="", help="可选场景提示")
+    p_dec.add_argument("--diff-lines", type=int, default=0, help="可选 Diff 行数")
+    p_dec.add_argument("--has-images", action="store_true", help="是否包含图片")
+    p_dec.add_argument("--rule", default="", help="强制指定规则号")
+
+    p_exec = sub.add_parser("exec", help="执行通用分流任务（#06~#30）")
+    p_exec.add_argument("--prompt", required=True, help="任务提示词")
+    p_exec.add_argument("--rule", default="", help="指定规则号")
+    p_exec.add_argument("--dir", default="", help="只读工作区目录")
+    p_exec.add_argument("--law-articles", default="", help="规则 #29 已核验中国法条原文")
+    p_exec.add_argument("--law-keywords", default="", help="规则 #29 离线法条库自动检索关键词")
+    p_exec.add_argument("--timeout-sec", type=float, default=None, help="超时秒数")
+
+    p_dr = sub.add_parser("deep-research", help="执行公网深度调研（#01/#02/#03）")
+    p_dr.add_argument("--topic", required=True, help="研究课题")
+    p_dr.add_argument("--strategy", choices=["auto", "native", "dual_blind"], default="auto")
+    p_dr.add_argument("--phase", choices=["auto", "plan", "confirm"], default="auto")
+    p_dr.add_argument("--conv-id", default="", help="confirm 阶段会话 ID")
+    p_dr.add_argument("--edit-plan", default="", help="计划修订指令")
+    p_dr.add_argument("--force-local", action="store_true")
+
+    p_rev = sub.add_parser("review", help="执行代码预审或架构挑刺（#04/#05）")
+    p_rev.add_argument("--file", default="", help="待审文件路径")
+    p_rev.add_argument("--content", default="", help="待审文本正文")
+    p_rev.add_argument(
+        "--stage",
+        choices=["plan_critique", "small_diff", "mid_dev_prescreen", "final", "pre_merge", "heavy_refactor"],
+        default="small_diff",
+    )
+    p_rev.add_argument("--diff-lines", type=int, default=0)
+    p_rev.add_argument("--dir", default="", help="跨文件预筛目录")
+
+    p_math = sub.add_parser("math-crosscheck", help="规则 #16 异构双轨数学盲拍对拍")
+    p_math.add_argument("--spec", required=True, help="纯数学问题定义")
+    p_math.add_argument("--params-json", required=True, help="小尺度参数 JSON（如 '{\"dim\":4,\"steps\":10}'）")
+    p_math.add_argument("--track-a-json", default="", help="已算好的轨道 A 结果 JSON")
+    p_math.add_argument("--ssh-host", default="", help="远端 SSH 主机别名")
+
+    p_st = sub.add_parser("status", help="查看插件健康度、兄弟插件桥接状态与省额账本")
+    p_st.add_argument("--no-ax", action="store_true", help="跳过实机 AX 探测")
+
+    sub.add_parser("rules", help="列出全部 30 条精细化分流规则摘要")
+    sub.add_parser("setup-guide", help="打印 Gemini.app 关联文件夹与「始终允许」配置指南")
+    return p
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+    engine = OffloadEngine()
+
+    if ns.command == "decide":
+        res = classify_task(
+            task_text=ns.task_text,
+            task_hint=ns.hint,
+            diff_lines=ns.diff_lines,
+            has_images=ns.has_images,
+            force_rule=ns.rule,
+        )
+        res["ok"] = True
+        return _emit(res)
+
+    if ns.command == "exec":
+        return _emit(
+            engine.execute_offload(
+                prompt=ns.prompt,
+                rule_id=ns.rule,
+                workspace_dir=ns.dir,
+                verified_law_articles=ns.law_articles,
+                law_query_keywords=ns.law_keywords,
+                timeout_sec=ns.timeout_sec,
+            )
+        )
+
+    if ns.command == "deep-research":
+        return _emit(
+            engine.execute_deep_research(
+                topic=ns.topic,
+                strategy=ns.strategy,
+                phase=ns.phase,
+                conv_id=ns.conv_id,
+                edit_plan_prompt=ns.edit_plan,
+                force_local=ns.force_local,
+            )
+        )
+
+    if ns.command == "review":
+        text = ns.content
+        if ns.file:
+            text = Path(ns.file).read_text(encoding="utf-8")
+        return _emit(
+            engine.execute_review(
+                content=text,
+                stage=ns.stage,
+                diff_lines=ns.diff_lines,
+                workspace_dir=ns.dir,
+            )
+        )
+
+    if ns.command == "math-crosscheck":
+        params = json.loads(ns.params_json)
+        ta_res = json.loads(ns.track_a_json) if ns.track_a_json else None
+        return _emit(
+            engine.execute_math_crosscheck(
+                problem_spec=ns.spec,
+                small_scale_params=params,
+                track_a_result=ta_res,
+                ssh_host=ns.ssh_host,
+            )
+        )
+
+    if ns.command == "status":
+        return _emit(engine.get_status(check_ax=not ns.no_ax))
+
+    if ns.command == "rules":
+        summary = [{"rule_id": r["rule_id"], "title": r["title"], "channel": r["channel"], "models": r["primary_models"]} for r in RULES_LIST]
+        return _emit({"ok": True, "count": len(summary), "rules": summary})
+
+    if ns.command == "setup-guide":
+        guide = PLUGIN_ROOT / "skills" / "gemini-offload" / "references" / "setup-always-allow.md"
+        print(guide.read_text(encoding="utf-8"))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

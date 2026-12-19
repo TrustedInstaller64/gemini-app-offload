@@ -1,0 +1,15 @@
+{
+  "name": "gemini-app-offload",
+  "displayName": "Gemini App 智能省额度分流器",
+  "version": "1.0.0",
+  "description": "按 30 条精细化规则将公网深度调研、代码预审、数学异构对拍、多模态精读与写作润色合规无焦点分流至本机 macOS Gemini.app，大幅节省 Antigravity 额度。",
+  "author": "TrustedInstaller64",
+  "homepage": "https://github.com/TrustedInstaller64/gemini-app-offload",
+  "repository": "https://github.com/TrustedInstaller64/gemini-app-offload",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查 Gemini App 智能省额度分流器健康状态与累计节省的 Antigravity Token 账本",
+    "请使用 Gemini App 原生 Deep Research 调研当前主流开源向量数据库的性能与成本对比",
+    "用 Gemini App 3 路盲审集群先挑刺这份架构设计方案并指出潜在边界缺陷"
+  ]
+}
