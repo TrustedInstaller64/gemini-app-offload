@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -352,6 +353,8 @@ class OffloadEngine:
             )
             self.ax_binary_source = source
         self.sleep_fn = sleep_fn
+        # 进程内主窗口互斥队列：确保多线程 3 路/6 路分流在内存排队后再启动子进程，避免排队耗时挤占单路子进程超时
+        self._inproc_window_lock = threading.Lock()
         self.max_concurrency = max(1, min(6, int(self.settings.get("max_concurrency", 6))))
         self.auto_launch = bool(self.settings.get("auto_launch_gemini_app", True))
         self.backoff_seconds = [int(x) for x in (self.settings.get("rate_limit_backoff_seconds") or [5, 15, 45])]
@@ -433,13 +436,14 @@ class OffloadEngine:
             for tier_idx, candidates in enumerate(model_tiers):
                 attempts = 0
                 while True:
-                    res = self.ax.run_temp_chat(
-                        prompt_file=pfile,
-                        model_candidates=candidates,
-                        timeout_sec=t_sec,
-                        close_window=True,
-                        auto_launch=self.auto_launch,
-                    )
+                    with self._inproc_window_lock:
+                        res = self.ax.run_temp_chat(
+                            prompt_file=pfile,
+                            model_candidates=candidates,
+                            timeout_sec=t_sec,
+                            close_window=True,
+                            auto_launch=self.auto_launch,
+                        )
                     last_res = res
                     if res.get("ok"):
                         self._record_savings(rule_id, channel, prompt, str(res.get("response") or ""))
@@ -696,14 +700,15 @@ class OffloadEngine:
                 for tier_idx, candidates in enumerate(model_tiers):
                     attempts = 0
                     while True:
-                        res = self.ax.run_canvas(
-                            prompt_file=pfile,
-                            model_candidates=candidates,
-                            prefer_code=prefer_code,
-                            timeout_sec=float(timeout_sec or self.settings.get("default_timeout_sec", 300)),
-                            close_window=True,
-                            auto_launch=self.auto_launch,
-                        )
+                        with self._inproc_window_lock:
+                            res = self.ax.run_canvas(
+                                prompt_file=pfile,
+                                model_candidates=candidates,
+                                prefer_code=prefer_code,
+                                timeout_sec=float(timeout_sec or self.settings.get("default_timeout_sec", 300)),
+                                close_window=True,
+                                auto_launch=self.auto_launch,
+                            )
                         last_res = res
                         if res.get("ok"):
                             self._record_savings(rid, channel, effective_prompt, str(res.get("response") or ""))
@@ -922,16 +927,17 @@ class OffloadEngine:
         pfile = self._write_prompt_file(topic.strip(), prefix="dr_topic") if phase in ("plan", "auto") else ""
         efile = self._write_prompt_file(edit_plan_prompt.strip(), prefix="dr_edit") if edit_plan_prompt.strip() else ""
         try:
-            res = self.ax.run_deep_research(
-                phase=phase,
-                prompt_file=pfile,
-                conv_id=conv_id,
-                edit_prompt_file=efile,
-                model_candidates=["Carbon High", "Carbon 高", "Neon High", "Neon 高"],
-                timeout_sec=t_sec,
-                close_window=(phase != "plan"),
-                auto_launch=self.auto_launch,
-            )
+            with self._inproc_window_lock:
+                res = self.ax.run_deep_research(
+                    phase=phase,
+                    prompt_file=pfile,
+                    conv_id=conv_id,
+                    edit_prompt_file=efile,
+                    model_candidates=["Carbon High", "Carbon 高", "Neon High", "Neon 高"],
+                    timeout_sec=t_sec,
+                    close_window=(phase != "plan"),
+                    auto_launch=self.auto_launch,
+                )
             if res.get("quota_exhausted"):
                 fb = decide_quota_exhausted_fallback(
                     estimated_total_tokens=estimate_tokens(topic, 3000),
@@ -1077,7 +1083,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "rules_registered": len(RULES_BY_ID),
             "ax_binary_source": self.ax_binary_source,
             "ax_helper": ax_info,

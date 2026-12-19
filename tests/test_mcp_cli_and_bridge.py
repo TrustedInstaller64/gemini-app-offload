@@ -299,14 +299,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             bundled.write_text("#!/bin/sh\necho bundled\n", encoding="utf-8")
             bundled.chmod(0o755)
 
-            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.1.0）必须自动回退 bundled
+            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.2.0）必须自动回退 bundled
             old_sub = root / "old-subagents"
             (old_sub / "bin").mkdir(parents=True)
             (old_sub / "lib").mkdir(parents=True)
             (old_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             old_bin = old_sub / "bin" / "gemini-ax-subagent"
             old_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.0.0\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.1.0\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -318,14 +318,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(src_old, "bundled_offload")
             self.assertEqual(chosen_old, bundled)
 
-            # 2. 新版升级后 gemini-ax-subagent（>= 1.1.0 且含全部 6 项必需子命令）必须优先共享复用
+            # 2. 新版升级后 gemini-ax-subagent（>= 1.2.0 且含全部 6 项必需子命令）必须优先共享复用
             new_sub = root / "new-subagents"
             (new_sub / "bin").mkdir(parents=True)
             (new_sub / "lib").mkdir(parents=True)
             (new_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             new_bin = new_sub / "bin" / "gemini-ax-subagent"
             new_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.1.0\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.0\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -386,6 +386,45 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertIn("1076", res.get("error", ""))
             self.assertNotEqual(res.get("status"), "blocked_by_readonly_safety_gate")
             self.assertEqual(bridge.load_active_leases(), {})
+
+    def test_review_3x_serializes_inproc_window_calls_without_overlap(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bridge = SubagentsBridge(shared_state_dir=root / "shared")
+            state = {"inflight": 0, "max_inflight": 0, "count": 0}
+            counter_lock = threading.Lock()
+
+            class _SerialProbeAx:
+                def run_temp_chat(self, prompt_file, model_candidates, timeout_sec, close_window=True, auto_launch=True):
+                    with counter_lock:
+                        state["inflight"] += 1
+                        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
+                        state["count"] += 1
+                    try:
+                        time.sleep(0.03)
+                        return {"ok": True, "code": 0, "model_actual": "Carbon High", "response": "VERDICT: APPROVE"}
+                    finally:
+                        with counter_lock:
+                            state["inflight"] -= 1
+
+            engine = OffloadEngine(
+                ax_backend=_SerialProbeAx(),
+                bridge=bridge,
+                offload_state_dir=root / "offload",
+                sleep_fn=lambda _s: None,
+            )
+            res = engine.execute_review(
+                content="def add(a, b):\n    return a + b\n",
+                stage="small_diff",
+                diff_lines=2,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["perspectives"]), 3)
+            self.assertEqual(state["count"], 3)
+            self.assertEqual(state["max_inflight"], 1)
 
 
 if __name__ == "__main__":

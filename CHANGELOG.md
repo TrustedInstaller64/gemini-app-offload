@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-19
+
+### 变更与增强（零桌面弹窗 · 主窗口单窗排队架构）
+- **全程仅复用 `Gemini.app` 主窗口（100% 永不新建小窗口）**：新增 `ensurePrimaryMainWindow`，全面替代原有默认触发 `新窗口 / New Window` 的独立小窗建窗路径，彻底消除后台调用时在桌面弹出独立小窗口抢占界面的问题；强化 `closeWorkerWindowSafely` 永不关闭带侧边栏主窗口。
+- **单主窗口全程持锁排队防冲撞**：`run-temp-chat`、`run-canvas`、`run-deep-research` 改为在整轮等待回答与恢复原模型期间全程持有跨进程 `ax_ui.lock`（并在 `OffloadEngine` 增设进程内 `threading.Lock` 排队），确保多路并发（3 路盲审 / 6 路双盲 / 跨插件并发）严格 FIFO 排队复用同一主窗口、零串台且不挤占单路子进程超时。
+- **主窗口临时对话激活与中文模型名增强**：`activateFreshTemporaryChat` 在主窗口停留在历史对话或任务槽位时先回到新对话对话态再直点 `tempChat_button`，完成后自动清屏回新对话页；`normalizeModelTokens` 新增中文元素名映射（碳/氖/氢/氦）与 `helium` 家族匹配；`run-canvas` 同步补齐 `chat.failedTurnErrorView` (`code=18`) 早退检测。
+- **共享二进制版本门禁升至 `>= 1.2.0`**：确保兄弟插件 `gemini-app-subagents` 同步升至 `1.2.0` 前本机优先使用零弹窗的自带控制器，升级对齐后自动恢复共享。
+
 ## [1.1.0] - 2026-12-19
 
 ### 修复（基于 macOS 真机 `Gemini.app` 端到端实测）

@@ -34,7 +34,7 @@ REQUIRED_AX_SUBCOMMANDS = (
     "test-model-match",
 )
 
-MIN_SHARED_AX_VERSION = (1, 1, 0)
+MIN_SHARED_AX_VERSION = (1, 2, 0)
 
 
 def _parse_semver(raw: str) -> Tuple[int, int, int]:
@@ -159,7 +159,7 @@ def resolve_offload_state_dir(settings: Optional[Dict[str, Any]] = None) -> Path
 
 
 def probe_ax_binary_capabilities(ax_bin: Path) -> Dict[str, Any]:
-    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令且满足最低版本要求（>= 1.1.0）。"""
+    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令且满足最低版本要求（>= 1.2.0）。"""
     if not ax_bin.is_file() or not os.access(str(ax_bin), os.X_OK):
         return {"compatible": False, "missing": list(REQUIRED_AX_SUBCOMMANDS), "reason": "binary_missing_or_not_executable"}
     try:
