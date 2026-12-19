@@ -2,7 +2,7 @@
 
 [简体中文文档](README.md)
 
-`gemini-app-offload` (version `1.2.0`) is a macOS plugin for Antigravity that routes eligible auxiliary tasks to a locally installed and signed-in `/Applications/Gemini.app`.
+`gemini-app-offload` (version `1.2.1`) is a macOS plugin for Antigravity that routes eligible auxiliary tasks to a locally installed and signed-in `/Applications/Gemini.app`.
 
 Using native macOS `AXUIElement` Accessibility APIs in the background against `/Applications/Gemini.app` (`com.google.GeminiMacOS`), the plugin evaluates 30 routing rules (`R01`–`R30`) to offload public-web deep research, pre-code architecture critiques, small self-contained diff reviews (`<= 300` lines), heterogeneous dual-track mathematical cross-checks, screenshot visual audits and OCR, large local document reads, Canvas source extraction, and prose polishing to the separate consumer quota of `Gemini.app`, while keeping core engineering edits and merge-gate reviews in Antigravity.
 
@@ -14,18 +14,19 @@ Using native macOS `AXUIElement` Accessibility APIs in the background against `/
 - **No Proxy and No Credential Extraction**: The plugin does not open any HTTP or OpenAI-compatible proxy port, does not intercept network traffic, does not read browser or application Cookies, Keychain entries, or OAuth tokens, and does not patch application binaries or inject dynamic libraries.
 - **Zero Third-Party Python Dependencies**: The Python orchestrator, router, hook, and MCP server rely solely on the macOS system `/usr/bin/python3` (3.9+) standard library.
 
-## Key Architecture Behaviors (`v1.2.0`)
+## Key Architecture Behaviors (`v1.2.1`)
 
-### 1. Single Primary Window Reuse and Dual-Layer Locking
+### 1. Single Primary Window Reuse, Dual-Layer Locking, and Reversible Standard Chat
 
 - **Standard Window Filtering**: `getStandardWindows` filters `kAXWindowsAttribute` to elements with `AXRole == "AXWindow"` and `AXSubrole == "AXStandardWindow"`, excluding `AXDialog` mini floating windows.
 - **Main Window Reuse and Background Launch**: `ensurePrimaryMainWindow` reuses the `Gemini.app` main window that provides sidebar capability and does not invoke New Window menus to create popup windows. When `Gemini.app` is not running and `auto_launch_gemini_app` is `true` (default), `ensureGeminiRunning` starts it in the background via `/usr/bin/open -g -j -b com.google.GeminiMacOS`. If window lookup shifts focus, the helper restores the previous frontmost application.
-- **Dual-Layer Queueing Locks**: In Python, `OffloadEngine` serializes concurrent worker threads with an in-process `_inproc_window_lock` (`threading.Lock`) before spawning helper subprocesses. In Swift, the helper holds a cross-process `flock` on `~/.cache/gemini-app-subagents/ax_ui.lock` (overridable via `GEMINI_SUBAGENT_STATE_DIR`) across temporary chat activation, model switching, prompt submission, response polling, original model restoration, and resetting the window back to a clean new chat without closing the primary window.
+- **Reversible Standard Chat with Auto-Delete**: To work around an upstream issue where Gemini Temporary Chat ignores explicit model selections and falls back to `Auto` routing, `config/settings.json` defaults to `"chat_session_mode": "standard"` and `"auto_delete_standard_chat": true`. The helper starts a fresh standard chat so the chosen model and thinking tier apply, then deletes only the newly created conversation ID detected by diffing sidebar conversation IDs before and after sending, leaving existing history untouched. Once the upstream issue is fixed, set `chat_session_mode` back to `"temporary"` (or override via `local.json`, `GEMINI_OFFLOAD_CHAT_MODE=temporary`, or CLI `--chat-mode temporary`) to restore temporary chat without modifying code.
+- **Dual-Layer Queueing Locks**: In Python, `OffloadEngine` serializes concurrent worker threads with an in-process `_inproc_window_lock` (`threading.Lock`) before spawning helper subprocesses. In Swift, the helper holds a cross-process `flock` on `~/.cache/gemini-app-subagents/ax_ui.lock` (overridable via `GEMINI_SUBAGENT_STATE_DIR`) across chat activation, model switching, prompt submission, response polling, original model restoration, optional newly created chat deletion, and resetting the window back to a clean new chat without closing the primary window.
 
 ### 2. Exact Model Matching and Sibling Plugin Interoperability
 
 - **Multilingual Family and Thinking Tier Resolution**: The native Swift helper parses English and Chinese model families (`carbon`/`碳`, `neon`/`氖`, `hydrogen`/`氢`, `helium`/`氦`, `auto`, `pro`, `flash`, `ultra`) and thinking tiers (`xhigh`, `high`, `medium`, `low`, `default`, mapped from Chinese tier labels). In chat mode, requesting `high`, `medium`, or `xhigh` requires an exact tier match so `"Carbon 高"` does not match a standard `"Carbon"` tier. In task mode, where thinking depth is fixed server-side, matching checks family equality.
-- **Shared or Standalone Execution with `gemini-app-subagents`**: When the sibling plugin `gemini-app-subagents` (overridable via `GEMINI_SUBAGENTS_DIR`) is present and its `bin/gemini-ax-subagent` supports all six required subcommands (`run-temp-chat`, `run-deep-research`, `run-canvas`, `dispatch-task-slot`, `poll-task-slot`, `test-model-match`) at version `>= 1.2.0`, `OffloadEngine` shares that controller by default (unless overridden via `GEMINI_OFFLOAD_AX_BIN`) and shares `ax_ui.lock`, `pool.lock`, `task_pool.json`, `slot_leases.json`, and `safety_gate` (invoked with `writable=False`) under `~/.cache/gemini-app-subagents`. When `gemini-app-subagents` is absent or below `1.2.0`, the plugin operates independently with its bundled `bin/gemini-ax-offload` and built-in read-only audit fallback.
+- **Shared or Standalone Execution with `gemini-app-subagents`**: When the sibling plugin `gemini-app-subagents` (overridable via `GEMINI_SUBAGENTS_DIR`) is present and its `bin/gemini-ax-subagent` supports all six required subcommands (`run-temp-chat`, `run-deep-research`, `run-canvas`, `dispatch-task-slot`, `poll-task-slot`, `test-model-match`) at version `>= 1.2.1`, `OffloadEngine` shares that controller by default (unless overridden via `GEMINI_OFFLOAD_AX_BIN`) and shares `ax_ui.lock`, `pool.lock`, `task_pool.json`, `slot_leases.json`, and `safety_gate` (invoked with `writable=False`) under `~/.cache/gemini-app-subagents`. When `gemini-app-subagents` is absent or below `1.2.1`, the plugin operates independently with its bundled `bin/gemini-ax-offload` and built-in read-only audit fallback.
 
 ### 3. `/deep-research` Dynamic Routing Hook (`R01`–`R03`)
 
@@ -106,8 +107,8 @@ bash uninstall.sh [--target <dir>] [--purge-state] [--dry-run]
 
 ## Configuration and State Files
 
-- **Default Settings**: `config/settings.json` stores concurrency limits (`6`), timeouts (`300`s default, `900`s deep research), rate-limit backoff (`[5, 15, 45]`s), micro fallback ceiling (`2000` tokens), diff ceiling (`300` lines), and math/hallucination guard parameters.
-- **Local Overrides**: Place machine-specific overrides in `~/.config/gemini-app-offload/local.json` (or `GEMINI_OFFLOAD_LOCAL_CONFIG`), and set `GEMINI_OFFLOAD_MATH_SSH_HOST` for remote math execution aliases.
+- **Default Settings**: `config/settings.json` stores session mode flags (`chat_session_mode: "standard"`, `auto_delete_standard_chat: true`), concurrency limits (`6`), timeouts (`300`s default, `900`s deep research), rate-limit backoff (`[5, 15, 45]`s), micro fallback ceiling (`2000` tokens), diff ceiling (`300` lines), and math/hallucination guard parameters.
+- **Local Overrides**: Place machine-specific overrides in `~/.config/gemini-app-offload/local.json` (or `GEMINI_OFFLOAD_LOCAL_CONFIG`); override session mode via `GEMINI_OFFLOAD_CHAT_MODE` / `GEMINI_OFFLOAD_AUTO_DELETE_CHAT`, and set `GEMINI_OFFLOAD_MATH_SSH_HOST` for remote math execution aliases.
 - **State Directory**: Run logs, temporary prompt files, and `stats.json` are stored under `~/.cache/gemini-app-offload` (or `GEMINI_OFFLOAD_STATE_DIR`).
 
 ## Further Reading

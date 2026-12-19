@@ -206,6 +206,29 @@ class TestRulesAndRouter(unittest.TestCase):
         self.assertTrue(model_matches_target("Hydrogen", "Hydrogen Low", is_task_mode=False))
         self.assertFalse(model_matches_target("Hydrogen 高", "Hydrogen", is_task_mode=False))
 
+    def test_load_settings_chat_session_mode_defaults_and_env_override(self) -> None:
+        old_mode = os.environ.pop("GEMINI_OFFLOAD_CHAT_MODE", None)
+        old_del = os.environ.pop("GEMINI_OFFLOAD_AUTO_DELETE_CHAT", None)
+        try:
+            default_cfg = load_settings()
+            self.assertEqual(default_cfg.get("chat_session_mode"), "standard")
+            self.assertTrue(default_cfg.get("auto_delete_standard_chat"))
+
+            os.environ["GEMINI_OFFLOAD_CHAT_MODE"] = "temporary"
+            os.environ["GEMINI_OFFLOAD_AUTO_DELETE_CHAT"] = "false"
+            override_cfg = load_settings()
+            self.assertEqual(override_cfg.get("chat_session_mode"), "temporary")
+            self.assertFalse(override_cfg.get("auto_delete_standard_chat"))
+        finally:
+            if old_mode is None:
+                os.environ.pop("GEMINI_OFFLOAD_CHAT_MODE", None)
+            else:
+                os.environ["GEMINI_OFFLOAD_CHAT_MODE"] = old_mode
+            if old_del is None:
+                os.environ.pop("GEMINI_OFFLOAD_AUTO_DELETE_CHAT", None)
+            else:
+                os.environ["GEMINI_OFFLOAD_AUTO_DELETE_CHAT"] = old_del
+
 
 if __name__ == "__main__":
     unittest.main()

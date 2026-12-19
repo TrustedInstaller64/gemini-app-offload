@@ -22,12 +22,35 @@ class FakeAxBackend:
     def check(self, ensure_running: bool = False) -> Dict[str, Any]:
         return {"ok": True, "ax_trusted": True, "app_running": True}
 
-    def run_temp_chat(self, prompt_file: str, model_candidates: List[str], timeout_sec: float, close_window: bool = True, auto_launch: bool = True) -> Dict[str, Any]:
+    def run_temp_chat(
+        self,
+        prompt_file: str,
+        model_candidates: List[str],
+        timeout_sec: float,
+        close_window: bool = True,
+        auto_launch: bool = True,
+        session_mode: str = "temporary",
+        delete_chat: bool = False,
+    ) -> Dict[str, Any]:
         text = Path(prompt_file).read_text(encoding="utf-8")
-        self.calls.append({"op": "run_temp_chat", "models": list(model_candidates), "prompt": text})
+        self.calls.append(
+            {
+                "op": "run_temp_chat",
+                "models": list(model_candidates),
+                "prompt": text,
+                "session_mode": session_mode,
+                "delete_chat": delete_chat,
+            }
+        )
         if self.temp_chat_handler:
             return self.temp_chat_handler(text, model_candidates)
-        return {"ok": True, "model_actual": model_candidates[0] if model_candidates else "Carbon High", "response": f"OK:{model_candidates[0]}"}
+        return {
+            "ok": True,
+            "model_actual": model_candidates[0] if model_candidates else "Carbon High",
+            "session_mode": session_mode,
+            "chat_deleted": delete_chat if session_mode == "standard" else None,
+            "response": f"OK:{model_candidates[0]}",
+        }
 
     def run_deep_research(self, **kwargs: Any) -> Dict[str, Any]:
         self.calls.append({"op": "run_deep_research", **kwargs})
@@ -229,10 +252,28 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         self.engine.execute_offload(prompt="润色注释", rule_id="R24")
         st = self.engine.get_status(check_ax=True)
         self.assertTrue(st["ok"])
+        self.assertEqual(st["version"], "1.2.1")
         self.assertEqual(st["rules_registered"], 30)
+        self.assertEqual(st["chat_session_mode"], "standard")
+        self.assertTrue(st["auto_delete_standard_chat"])
         self.assertEqual(st["savings_ledger"]["total_offloads"], 1)
         self.assertGreater(st["savings_ledger"]["estimated_saved_tokens"], 0)
         self.assertIn("shared_ui_lock_path", st["subagents_bridge"])
+
+    def test_standard_chat_mode_with_auto_delete_and_temporary_revert(self) -> None:
+        r_std = self.engine.execute_offload(prompt="推导正则表达式", rule_id="R11")
+        self.assertTrue(r_std["ok"])
+        std_call = [c for c in self.ax.calls if c["op"] == "run_temp_chat"][-1]
+        self.assertEqual(std_call["session_mode"], "standard")
+        self.assertTrue(std_call["delete_chat"])
+
+        # 一键切换回临时对话模式（可无损还原）
+        self.engine.chat_session_mode = "temporary"
+        r_tmp = self.engine.execute_offload(prompt="推导正则表达式", rule_id="R11")
+        self.assertTrue(r_tmp["ok"])
+        tmp_call = [c for c in self.ax.calls if c["op"] == "run_temp_chat"][-1]
+        self.assertEqual(tmp_call["session_mode"], "temporary")
+        self.assertFalse(tmp_call["delete_chat"])
 
     def test_canvas_channel_rate_limit_backoff_and_quota_fallback(self) -> None:
         seq = [

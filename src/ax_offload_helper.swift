@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.2.0"
+let kHelperVersion = "1.2.1"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -50,6 +50,8 @@ struct HelperOutput: Codable {
     var body_text: String?
     var backup_skipped: Bool?
     var maybe_sent: Bool?
+    var session_mode: String?
+    var chat_deleted: Bool?
 }
 
 func sha256Hex(_ text: String) -> String {
@@ -409,31 +411,54 @@ func pressWindowNewChatButton(_ axApp: AXUIElement, _ win: AXUIElement) {
     }
 }
 
+func isTemporaryChatComposer(_ w: AXUIElement) -> Bool {
+    if let ta = findComposerTextArea(w) {
+        let d = axString(ta, kAXDescriptionAttribute).lowercased()
+        if d.contains("临时对话") || d.contains("temporary") {
+            return true
+        }
+    }
+    return false
+}
+
+func findTempChatToggleButton(_ w: AXUIElement) -> AXUIElement? {
+    return axFind(w, maxDepth: 15) { el in
+        if axString(el, "AXIdentifier") == "tempChat_button" { return true }
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let d = axString(el, kAXDescriptionAttribute).lowercased()
+        let t = axString(el, kAXTitleAttribute).lowercased()
+        return d.contains("临时对话") || t.contains("临时对话") || d.contains("temporary chat") || t.contains("temporary chat")
+    }
+}
+
+/// 在主窗口后台开启全新空白普通对话（确保退出任何残留临时对话开关，回到普通对话模式）。
+@discardableResult
+func activateFreshStandardChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    pressWindowNewChatButton(axApp, win)
+    if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
+        _ = axPress(askBtn)
+        usleep(250_000)
+    } else {
+        setAppMainWindowQuietly(win)
+        if let swChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) {
+            _ = axPress(swChat)
+            usleep(250_000)
+        }
+    }
+    if isTemporaryChatComposer(win) {
+        if let tempBtn = findTempChatToggleButton(win) {
+            _ = axPress(tempBtn)
+            _ = waitUntil(timeoutSec: 2.0, intervalMs: 80) { !isTemporaryChatComposer(win) }
+        }
+    }
+    return !isTemporaryChatComposer(win)
+}
+
 /// 在主窗口后台精准开启全新空白临时对话（先回到空白新对话对话态，再直点窗口内 tempChat_button）。
 @discardableResult
 func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
-    func isTempComposer(_ w: AXUIElement) -> Bool {
-        if let ta = findComposerTextArea(w) {
-            let d = axString(ta, kAXDescriptionAttribute).lowercased()
-            if d.contains("临时对话") || d.contains("temporary") {
-                return true
-            }
-        }
-        return false
-    }
-
-    func findTempChatButton(_ w: AXUIElement) -> AXUIElement? {
-        return axFind(w, maxDepth: 15) { el in
-            if axString(el, "AXIdentifier") == "tempChat_button" { return true }
-            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-            let d = axString(el, kAXDescriptionAttribute).lowercased()
-            let t = axString(el, kAXTitleAttribute).lowercased()
-            return d.contains("临时对话") || t.contains("临时对话") || d.contains("temporary chat") || t.contains("temporary chat")
-        }
-    }
-
     // 若当前不在空白临时对话（例如停留在历史对话、任务槽位或非空临时对话），先回到新对话并切回对话模式
-    if !isTempComposer(win) || countCopyButtons(win) > 0 {
+    if !isTemporaryChatComposer(win) || countCopyButtons(win) > 0 {
         pressWindowNewChatButton(axApp, win)
         if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
             _ = axPress(askBtn)
@@ -441,23 +466,23 @@ func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Boo
         }
     }
 
-    if !isTempComposer(win) {
-        _ = waitUntil(timeoutSec: 1.5, intervalMs: 80) { findTempChatButton(win) != nil }
-        if let tempBtn = findTempChatButton(win) {
+    if !isTemporaryChatComposer(win) {
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 80) { findTempChatToggleButton(win) != nil }
+        if let tempBtn = findTempChatToggleButton(win) {
             _ = axPress(tempBtn)
-            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTemporaryChatComposer(win) }) {
                 return true
             }
         }
         setAppMainWindowQuietly(win)
         if let tempItem = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) {
             _ = axPress(tempItem)
-            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTemporaryChatComposer(win) }) {
                 return true
             }
         }
     }
-    return isTempComposer(win)
+    return isTemporaryChatComposer(win)
 }
 
 // MARK: - Composer, Mode, Model & Tool Selectors
@@ -631,6 +656,8 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
 func isUiChromeNoise(_ raw: String, winTitle: String = "") -> Bool {
     let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.isEmpty { return true }
+    let strippedObj = t.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if strippedObj.isEmpty { return true }
     let low = t.lowercased()
     let fixedNoise: Set<String> = [
         "发起新对话",
@@ -1208,6 +1235,131 @@ func listSidebarConvIds(_ win: AXUIElement) -> [String] {
     return btns.map { axString($0, "AXIdentifier") }
 }
 
+/// 精确删除侧边栏中指定 convId 的单条普通对话记录（通过 AXShowMenu 上下文菜单 + 删除确认框，不触碰其他会话）。
+func deleteSidebarConversation(_ axApp: AXUIElement, _ win: AXUIElement, convId: String) -> Bool {
+    guard convId.hasPrefix("sidebar.conversation."), !convId.isEmpty else { return false }
+    _ = ensureSidebarOpen(win)
+    guard let target = findSidebarConv(win, convId: convId) else { return true }
+
+    let prevFront = NSWorkspace.shared.frontmostApplication
+    defer {
+        if let prev = prevFront,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            let prevAx = AXUIElementCreateApplication(prev.processIdentifier)
+            _ = AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = prev.activate(options: [])
+        }
+    }
+
+    func findContextDeleteMenuItem() -> AXUIElement? {
+        func searchIn(_ root: AXUIElement, depth: Int) -> AXUIElement? {
+            return axFind(root, maxDepth: depth) { el in
+                guard axString(el, kAXRoleAttribute) == "AXMenuItem" else { return false }
+                let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                return t == "删除" || t.lowercased() == "delete"
+            }
+        }
+        if let p = axParent(target.el), let item = searchIn(p, depth: 6) { return item }
+        if let item = searchIn(target.el, depth: 6) { return item }
+        if let item = searchIn(win, depth: 12) { return item }
+        // 在应用子节点中排查弹出菜单（排除顶部菜单栏中的“编辑 -> 删除”）
+        for child in axChildren(axApp) {
+            if axString(child, kAXRoleAttribute) == "AXMenuBar" { continue }
+            if let item = searchIn(child, depth: 10) { return item }
+        }
+        return nil
+    }
+
+    func findDeleteConfirmButton() -> AXUIElement? {
+        var sheets: [AXUIElement] = []
+        axFindAll(win, maxDepth: 6, pred: { el in
+            let r = axString(el, kAXRoleAttribute)
+            let s = axString(el, kAXSubroleAttribute)
+            return r == "AXSheet" || s == "AXDialog" || s == "AXSystemDialog"
+        }, out: &sheets)
+        for c in sheets {
+            if let btn = axFind(c, maxDepth: 10, pred: { el in
+                guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+                let id = axString(el, "AXIdentifier")
+                let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if t == "取消" || d == "取消" || t.lowercased() == "cancel" || d.lowercased() == "cancel" {
+                    return false
+                }
+                return id == "action-button-1" || t == "删除" || d == "删除" || t.lowercased() == "delete" || d.lowercased() == "delete"
+            }) {
+                return btn
+            }
+        }
+        return nil
+    }
+
+    setAppMainWindowQuietly(win)
+
+    func triggerMenuAsyncAndClickDelete() -> Bool {
+        // 先检查是否已有该会话的上下文删除菜单打开，避免重复触发
+        var deleteItem: AXUIElement? = findContextDeleteMenuItem()
+        if deleteItem == nil {
+            guard let curTarget = findSidebarConv(win, convId: convId) else { return false }
+            let targetEl = curTarget.el
+            // AppKit AXShowMenu 会在目标进程主线程进入模态 NSMenu 循环并阻塞 IPC 直至菜单关闭，
+            // 必须在后台队列异步发起，再由主线程立即定位并点击“删除”以瞬间解除模态循环。
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = AXUIElementPerformAction(targetEl, "AXShowMenu" as CFString)
+            }
+            _ = waitUntil(timeoutSec: 2.5, intervalMs: 60) {
+                if let item = findContextDeleteMenuItem() {
+                    deleteItem = item
+                    return true
+                }
+                return false
+            }
+        }
+        guard let delMenu = deleteItem else { return false }
+        usleep(150_000)
+        return axPress(delMenu) == .success
+    }
+
+    guard triggerMenuAsyncAndClickDelete() else { return false }
+
+    var confirmBtn: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) {
+        if let btn = findDeleteConfirmButton() {
+            confirmBtn = btn
+            return true
+        }
+        return false
+    }
+
+    if confirmBtn == nil {
+        _ = triggerMenuAsyncAndClickDelete()
+        _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) {
+            if let btn = findDeleteConfirmButton() {
+                confirmBtn = btn
+                return true
+            }
+            return false
+        }
+    }
+
+    if let btn = confirmBtn {
+        usleep(150_000)
+        _ = axPress(btn)
+        let goneFast = waitUntil(timeoutSec: 2.0, intervalMs: 100) {
+            findSidebarConv(win, convId: convId) == nil
+        }
+        if goneFast { return true }
+        if let retryBtn = findDeleteConfirmButton() {
+            _ = axPress(retryBtn)
+        }
+    }
+
+    return waitUntil(timeoutSec: 4.0, intervalMs: 120) {
+        findSidebarConv(win, convId: convId) == nil
+    }
+}
+
 func sidebarFlags(_ desc: String) -> (inProgress: Bool, needsAttention: Bool) {
     let low = desc.lowercased()
     let needs = desc.contains("需要注意") || low.contains("needs attention") || desc.contains("需要回应") || low.contains("needs input")
@@ -1236,7 +1388,7 @@ if cmd == "--version" || cmd == "-v" {
 }
 
 if cmd == "--help" || cmd == "-h" {
-    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-offload <check|ensure-worker-window|run-temp-chat|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version>"))
+    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-offload <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version>"))
 }
 
 // 零 GUI 依赖纯算法自测入口（供本地与 GitHub Actions macOS CI 校验精确模型匹配算法）
@@ -1342,7 +1494,11 @@ if cmd == "run-temp-chat" {
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     let closeWin = hasFlag("--close-window")
+    let useStandardChat = hasFlag("--standard-chat") || (argValue("--session-mode")?.lowercased() == "standard")
+    let deleteChatAfter = hasFlag("--delete-chat")
+    let activeSessionMode = useStandardChat ? "standard" : "temporary"
 
+    let initialFrontApp = NSWorkspace.shared.frontmostApplication
     var uiLockFd = acquireUiDispatchLock()
     let winRes = ensurePrimaryMainWindow(axApp)
     guard let win = winRes.window else {
@@ -1352,7 +1508,20 @@ if cmd == "run-temp-chat" {
 
     var startModelToRestore = ""
     var modelRestored = false
-    func cleanupAndEmit(_ out: HelperOutput) -> Never {
+    var beforeConvIds: Set<String> = []
+    var createdConvId: String? = nil
+
+    func captureCreatedConvIdIfNeeded() {
+        guard useStandardChat && deleteChatAfter && createdConvId == nil else { return }
+        let nowIds = listSidebarConvIds(win)
+        if let diff = nowIds.first(where: { !beforeConvIds.contains($0) }) {
+            createdConvId = diff
+        }
+    }
+
+    func cleanupAndEmit(_ outIn: HelperOutput) -> Never {
+        var out = outIn
+        out.session_mode = activeSessionMode
         var tempRestoreLockFd: Int32 = -1
         if uiLockFd < 0 {
             tempRestoreLockFd = acquireUiDispatchLock()
@@ -1361,9 +1530,28 @@ if cmd == "run-temp-chat" {
             restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
             modelRestored = true
         }
-        if closeWin && out.ok && countCopyButtons(win) > 0 {
-            // 常规收尾清空刚跑完的临时对话画面，让主窗口回到干净新对话页且绝不关闭主窗口
+        if useStandardChat && deleteChatAfter {
+            captureCreatedConvIdIfNeeded()
+        }
+        if closeWin && out.ok && (countCopyButtons(win) > 0 || (useStandardChat && deleteChatAfter)) {
+            // 先将主窗口切回空白新对话页，使刚结束的分流会话脱离当前活跃视图，且绝不关闭主窗口
             pressWindowNewChatButton(axApp, win)
+        }
+        if useStandardChat && deleteChatAfter {
+            if let cid = createdConvId {
+                out.conv_id = cid
+                out.chat_deleted = deleteSidebarConversation(axApp, win, convId: cid)
+            } else {
+                out.chat_deleted = false
+            }
+        }
+        if let prev = initialFrontApp,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            let prevAx = AXUIElementCreateApplication(prev.processIdentifier)
+            _ = AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = prev.activate(options: [])
+            usleep(80_000)
         }
         if tempRestoreLockFd >= 0 {
             releaseUiDispatchLock(tempRestoreLockFd)
@@ -1375,7 +1563,15 @@ if cmd == "run-temp-chat" {
         emitAndExit(out)
     }
 
-    _ = activateFreshTemporaryChat(axApp, win)
+    if useStandardChat {
+        if deleteChatAfter {
+            _ = ensureSidebarOpen(win)
+            beforeConvIds = Set(listSidebarConvIds(win))
+        }
+        _ = activateFreshStandardChat(axApp, win)
+    } else {
+        _ = activateFreshTemporaryChat(axApp, win)
+    }
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: false)
     startModelToRestore = modelSel.startModel
@@ -1403,12 +1599,12 @@ if cmd == "run-temp-chat" {
     let beforeSet = Set(beforeTexts)
     func filterAssistantDelta(_ texts: [String]) -> [String] {
         let curWinTitle = axString(win, kAXTitleAttribute)
-        return texts.filter { raw in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
-            if isUiChromeNoise(t, winTitle: curWinTitle) { return false }
-            if t == promptTrimmed { return false }
-            return true
+        return texts.compactMap { raw -> String? in
+            let t = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return nil }
+            if isUiChromeNoise(t, winTitle: curWinTitle) { return nil }
+            if t == promptTrimmed { return nil }
+            return t
         }
     }
 
@@ -1423,6 +1619,7 @@ if cmd == "run-temp-chat" {
     var finished = false
 
     while CFAbsoluteTimeGetCurrent() < deadline {
+        captureCreatedConvIdIfNeeded()
         let isRunning = (findStopButton(win) != nil)
         if isRunning { sawRunning = true }
 
@@ -1492,7 +1689,7 @@ if cmd == "run-temp-chat" {
         cleanupAndEmit(HelperOutput(
             ok: false,
             code: 124,
-            error: "临时对话等待回答超时",
+            error: useStandardChat ? "普通对话等待回答超时" : "临时对话等待回答超时",
             model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
             body_text: answer.isEmpty ? nil : answer
         ))
@@ -1500,7 +1697,7 @@ if cmd == "run-temp-chat" {
     cleanupAndEmit(HelperOutput(
         ok: true,
         code: 0,
-        message: "临时对话完成",
+        message: useStandardChat ? "普通对话完成" : "临时对话完成",
         app_auto_launched: runRes.launched,
         model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
         model_changed: modelSel.changed,
@@ -1901,12 +2098,12 @@ if cmd == "run-canvas" {
     let promptTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     func filterCanvasAssistantDelta(_ texts: [String]) -> [String] {
         let curWinTitle = axString(win, kAXTitleAttribute)
-        return texts.filter { raw in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
-            if isUiChromeNoise(t, winTitle: curWinTitle) { return false }
-            if t == promptTrimmed { return false }
-            return true
+        return texts.compactMap { raw -> String? in
+            let t = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return nil }
+            if isUiChromeNoise(t, winTitle: curWinTitle) { return nil }
+            if t == promptTrimmed { return nil }
+            return t
         }
     }
 

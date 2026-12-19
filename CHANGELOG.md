@@ -2,6 +2,13 @@
 
 本项目遵循[语义化版本规范（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [1.2.1] - 2026-12-19
+
+### 临时规避与可还原配置（普通对话默认模式与新建会话自动删除）
+- **默认对话模式切换为普通对话（可一键配置还原）**：由于当前全平台 `Gemini` 临时对话存在忽略显式选定模型与思考档位并退化为 `Auto` 路由的上游行为，`config/settings.json` 新增 `chat_session_mode`（默认值 `"standard"`，支持 `"standard"` 与 `"temporary"`）及 `auto_delete_standard_chat`（默认值 `true`）两项配置。当上游问题修复后，用户只需将 `chat_session_mode` 改回 `"temporary"`（或通过 `local.json`、`GEMINI_OFFLOAD_CHAT_MODE=temporary` 或 CLI `--chat-mode temporary` 覆盖）即可在不修改源码的前提下还原为临时对话模式。
+- **原生控制器双模并存与新建单会话自动删除**：`src/ax_offload_helper.swift` 完整保留 `activateFreshTemporaryChat` 原有路径，同时新增 `activateFreshStandardChat`（确保退出残留临时对话开关并回到普通对话态）与 `deleteSidebarConversation`（通过发送前后侧边栏会话集合差集精准定位本次新建的唯一 `conv_id`，经 `AXShowMenu` 上下文菜单与删除确认弹窗自动清理本次分流对话，不触碰既有历史会话）。`run-temp-chat` 子命令新增 `--standard-chat`（或 `--session-mode standard`）与 `--delete-chat` 参数，并在返回 JSON 中增加 `session_mode` 与 `chat_deleted` 状态字段。
+- **共享控制器版本门禁与状态透出**：`SubagentsBridge` 将共享控制器最低兼容版本门禁提升至 `1.2.1`，确保在兄弟插件同步升级前优先使用自带的 `1.2.1` 控制器；`offload_status` 响应新增 `chat_session_mode` 与 `auto_delete_standard_chat` 字段以便实时核查当前模式。
+
 ## [1.2.0] - 2026-12-19
 
 ### 变更与增强（主窗口单窗排队与无弹窗复用）

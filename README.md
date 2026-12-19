@@ -2,7 +2,7 @@
 
 [English Documentation](README.en.md)
 
-`gemini-app-offload`（版本 `1.2.0`）是一款面向 macOS 的 Antigravity 插件，用于将符合条件的辅助任务分流至本机已安装并登录的 `/Applications/Gemini.app`。
+`gemini-app-offload`（版本 `1.2.1`）是一款面向 macOS 的 Antigravity 插件，用于将符合条件的辅助任务分流至本机已安装并登录的 `/Applications/Gemini.app`。
 
 该插件通过 macOS 原生 `AXUIElement` 辅助功能接口在后台控制 `Gemini.app`（`com.google.GeminiMacOS`），依据 30 条精细化分流规则（`R01`~`R30`）将纯公网深度调研、编码前架构挑刺、自包含小规模 Diff 盲审、数学异构双轨对拍、截图视觉审计与 OCR、本地大文档只读精读、Canvas 源码提取以及文本润色等任务交由 `Gemini.app` 的独立消费端订阅额度执行，同时将核心业务编码与合入终审保留在 Antigravity 本地。
 
@@ -14,18 +14,19 @@
 - **零反代与零凭证提取**：插件不开启任何 HTTP 或 OpenAI 兼容反代端口，不拦截网络流量，不读取浏览器或应用的 Cookie、Keychain 或 OAuth 凭证，也不修改 `Gemini.app` 应用二进制文件或注入动态库。
 - **零第三方 Python 依赖**：核心编排器、路由模块、钩子脚本与 MCP 服务端仅使用 macOS 系统 `/usr/bin/python3`（3.9 及以上版本）标准库运行，不引入外部 Python 运行时依赖。
 
-## 关键架构特性（`v1.2.0`）
+## 关键架构特性（`v1.2.1`）
 
-### 1. 单主窗口复用与双层锁排队
+### 1. 单主窗口复用、双层锁排队与可还原普通对话模式
 
 - **标准窗口过滤**：Swift 控制器中的 `getStandardWindows` 函数仅匹配 `AXRole == "AXWindow"` 且 `AXSubrole == "AXStandardWindow"` 的标准窗口，自动排除 `AXDialog` 类型的迷你浮窗。
 - **主窗口复用与静默启动**：`ensurePrimaryMainWindow` 函数全程复用带有侧边栏的 `Gemini.app` 主窗口，不调用新建窗口菜单创建独立辅助窗口。当 `Gemini.app` 尚未运行且 `config/settings.json` 中的 `auto_launch_gemini_app` 为 `true`（默认启用）时，控制器通过 `/usr/bin/open -g -j -b com.google.GeminiMacOS` 在后台静默启动应用；如果窗口定位过程中发生焦点偏移，控制器会自动恢复原先的前台应用。
-- **双层互斥排队**：Python 侧的 `OffloadEngine` 类通过进程内 `_inproc_window_lock`（`threading.Lock`）对多线程并发分流请求执行内存排队，随后再启动子进程。Swift 侧控制器通过跨进程 `flock` 全程持有 `~/.cache/gemini-app-subagents/ax_ui.lock`（支持通过环境变量 `GEMINI_SUBAGENT_STATE_DIR` 覆盖），依次覆盖临时对话激活、模型切换、提示词发送、回答读取、原模型恢复与主窗口新对话复位全过程；在常规收尾阶段，控制器仅将主窗口重置为空白新对话页，而不关闭主窗口。
+- **可还原普通对话与新建会话自动清理**：为规避当前 `Gemini` 临时对话忽略所选模型并回退为 `Auto` 路由的上游行为，插件在 `config/settings.json` 中默认设置 `"chat_session_mode": "standard"` 与 `"auto_delete_standard_chat": true`。在该模式下，原生控制器开启空白普通对话以确保所选模型与思考档位生效，并在提取回答后依据侧边栏发送前后的会话差集自动删除本次新建的单条分流对话，不触碰其他历史记录。待上游行为修复后，用户只需将 `chat_session_mode` 改回 `"temporary"`（或通过 `local.json`、`GEMINI_OFFLOAD_CHAT_MODE=temporary` 或 CLI `--chat-mode temporary` 覆盖）即可恢复临时对话模式。
+- **双层互斥排队**：Python 侧的 `OffloadEngine` 类通过进程内 `_inproc_window_lock`（`threading.Lock`）对多线程并发分流请求执行内存排队，随后再启动子进程。Swift 侧控制器通过跨进程 `flock` 全程持有 `~/.cache/gemini-app-subagents/ax_ui.lock`（支持通过环境变量 `GEMINI_SUBAGENT_STATE_DIR` 覆盖），依次覆盖对话激活、模型切换、提示词发送、回答读取、原模型恢复、可选新建会话删除与主窗口新对话复位全过程；在常规收尾阶段，控制器仅将主窗口重置为空白新对话页，而不关闭主窗口。
 
 ### 2. 精确模型匹配与兄弟插件协同
 
 - **中英文模型族与思考档位匹配**：Swift 原生控制器支持中英文模型族（`carbon`/`碳`、`neon`/`氖`、`hydrogen`/`氢`、`helium`/`氦`、`auto`、`pro`、`flash`、`ultra`）及思考档位（`xhigh`、`high`、`medium`、`low`、`default`，对应中文“极高/超高/最高”、“高”、“中”、“低/标准”、“自动”）的精确解析。在对话模式下，请求 `high`、`medium` 或 `xhigh` 时控制器校验档位严格相等，避免“Carbon 高”误匹配为“Carbon”标准档；在任务模式下，由于服务端固定标准思考深度，控制器按模型族一致判定匹配。
-- **与 `gemini-app-subagents` 共享或独立运行**：如果本机已安装兄弟插件 `gemini-app-subagents`（支持通过 `GEMINI_SUBAGENTS_DIR` 指定路径），且其 `bin/gemini-ax-subagent` 支持全部 6 个必需子命令（`run-temp-chat`、`run-deep-research`、`run-canvas`、`dispatch-task-slot`、`poll-task-slot`、`test-model-match`）并且版本号不低于 `1.2.0`，则默认优先共享该控制器（也可通过 `GEMINI_OFFLOAD_AX_BIN` 手动覆盖），并与之共用 `~/.cache/gemini-app-subagents` 目录下的 `ax_ui.lock`、`pool.lock`、`task_pool.json`、`slot_leases.json` 与 `safety_gate`（由本插件传入 `writable=False`）。如果本机未安装该兄弟插件或其版本低于 `1.2.0`，本插件自动使用自带的 `bin/gemini-ax-offload` 与内置只读审计逻辑独立运行。
+- **与 `gemini-app-subagents` 共享或独立运行**：如果本机已安装兄弟插件 `gemini-app-subagents`（支持通过 `GEMINI_SUBAGENTS_DIR` 指定路径），且其 `bin/gemini-ax-subagent` 支持全部 6 个必需子命令（`run-temp-chat`、`run-deep-research`、`run-canvas`、`dispatch-task-slot`、`poll-task-slot`、`test-model-match`）并且版本号不低于 `1.2.1`，则默认优先共享该控制器（也可通过 `GEMINI_OFFLOAD_AX_BIN` 手动覆盖），并与之共用 `~/.cache/gemini-app-subagents` 目录下的 `ax_ui.lock`、`pool.lock`、`task_pool.json`、`slot_leases.json` 与 `safety_gate`（由本插件传入 `writable=False`）。如果本机未安装该兄弟插件或其版本低于 `1.2.1`，本插件自动使用自带的 `bin/gemini-ax-offload` 与内置只读审计逻辑独立运行。
 
 ### 3. `/deep-research` 动态路由钩子（`R01`~`R03`）
 
@@ -117,8 +118,8 @@ bash uninstall.sh [--target <目录>] [--purge-state] [--dry-run]
 
 ## 配置与状态目录
 
-- **默认配置**：`config/settings.json` 定义共享状态目录、并发上限（默认 `6`）、超时时长、退避序列（`[5, 15, 45]`）、微任务回退阈值（`2000` tokens）、Diff 行数上限（`300` 行）及防幻觉门禁参数。
-- **私有本地覆盖**：用户可在 `~/.config/gemini-app-offload/local.json`（或通过 `GEMINI_OFFLOAD_LOCAL_CONFIG` 指定路径）中覆盖本地配置；数学对拍远端主机别名可通过 `GEMINI_OFFLOAD_MATH_SSH_HOST` 指定，避免写入仓库文件。
+- **默认配置**：`config/settings.json` 定义共享状态目录、对话模式开关（`chat_session_mode` 默认 `"standard"`、`auto_delete_standard_chat` 默认 `true`）、并发上限（默认 `6`）、超时时长、退避序列（`[5, 15, 45]`）、微任务回退阈值（`2000` tokens）、Diff 行数上限（`300` 行）及防幻觉门禁参数。
+- **私有本地覆盖**：用户可在 `~/.config/gemini-app-offload/local.json`（或通过 `GEMINI_OFFLOAD_LOCAL_CONFIG` 指定路径）中覆盖本地配置；对话模式与自动删除行为支持通过 `GEMINI_OFFLOAD_CHAT_MODE` 与 `GEMINI_OFFLOAD_AUTO_DELETE_CHAT` 环境变量覆盖，数学对拍远端主机别名可通过 `GEMINI_OFFLOAD_MATH_SSH_HOST` 指定，避免写入仓库文件。
 - **运行状态目录**：运行日志、临时提示词文件与统计账本 `stats.json` 保存在 `~/.cache/gemini-app-offload`（或 `GEMINI_OFFLOAD_STATE_DIR`）。
 
 ## 延伸阅读

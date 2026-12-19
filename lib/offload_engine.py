@@ -142,6 +142,8 @@ class SubprocessOffloadAxBackend:
         timeout_sec: float,
         close_window: bool = True,
         auto_launch: bool = True,
+        session_mode: str = "temporary",
+        delete_chat: bool = False,
     ) -> Dict[str, Any]:
         args = [
             "run-temp-chat",
@@ -152,6 +154,10 @@ class SubprocessOffloadAxBackend:
         ]
         if model_candidates:
             args.extend(["--model", ",".join(model_candidates)])
+        if session_mode == "standard":
+            args.append("--standard-chat")
+            if delete_chat:
+                args.append("--delete-chat")
         if close_window:
             args.append("--close-window")
         if not auto_launch:
@@ -357,6 +363,9 @@ class OffloadEngine:
         self._inproc_window_lock = threading.Lock()
         self.max_concurrency = max(1, min(6, int(self.settings.get("max_concurrency", 6))))
         self.auto_launch = bool(self.settings.get("auto_launch_gemini_app", True))
+        raw_mode = str(self.settings.get("chat_session_mode") or "standard").strip().lower()
+        self.chat_session_mode = raw_mode if raw_mode in ("standard", "temporary") else "standard"
+        self.auto_delete_standard_chat = bool(self.settings.get("auto_delete_standard_chat", True))
         self.backoff_seconds = [int(x) for x in (self.settings.get("rate_limit_backoff_seconds") or [5, 15, 45])]
         self.micro_token_ceiling = int(self.settings.get("quota_fallback_micro_token_ceiling", 2000))
 
@@ -423,9 +432,19 @@ class OffloadEngine:
         rule_id: str = "R09",
         channel: str = "temp_chat_single",
         timeout_sec: Optional[float] = None,
+        chat_mode_override: Optional[str] = None,
+        delete_chat_override: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """带限流退避（5s/15s/45s）、同级模型内部回退与护额式分级回退的临时对话执行器。"""
+        """带限流退避（5s/15s/45s）、同级模型内部回退与护额式分级回退的对话执行器（支持普通对话与临时对话可配置切换）。"""
         t_sec = float(timeout_sec if timeout_sec is not None else self.settings.get("default_timeout_sec", 300))
+        eff_mode = (chat_mode_override or self.chat_session_mode or "standard").strip().lower()
+        if eff_mode not in ("standard", "temporary"):
+            eff_mode = "standard"
+        eff_delete = (
+            bool(delete_chat_override)
+            if delete_chat_override is not None
+            else (eff_mode == "standard" and self.auto_delete_standard_chat)
+        )
         model_tiers: List[List[str]] = [list(primary_models)]
         if peer_fallback_models:
             model_tiers.append(list(peer_fallback_models))
@@ -443,6 +462,8 @@ class OffloadEngine:
                             timeout_sec=t_sec,
                             close_window=True,
                             auto_launch=self.auto_launch,
+                            session_mode=eff_mode,
+                            delete_chat=eff_delete,
                         )
                     last_res = res
                     if res.get("ok"):
@@ -1083,8 +1104,10 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.2.0",
+            "version": "1.2.1",
             "rules_registered": len(RULES_BY_ID),
+            "chat_session_mode": self.chat_session_mode,
+            "auto_delete_standard_chat": self.auto_delete_standard_chat,
             "ax_binary_source": self.ax_binary_source,
             "ax_helper": ax_info,
             "subagents_bridge": self.bridge.get_bridge_status(),

@@ -43,6 +43,16 @@ def load_settings(settings_path: Optional[Path] = None) -> Dict[str, Any]:
     env_ssh = os.environ.get("GEMINI_OFFLOAD_MATH_SSH_HOST", "").strip()
     if env_ssh:
         cfg.setdefault("math_crosscheck", {})["default_ssh_host"] = env_ssh
+
+    env_chat_mode = os.environ.get("GEMINI_OFFLOAD_CHAT_MODE", "").strip().lower()
+    if env_chat_mode in ("standard", "temporary"):
+        cfg["chat_session_mode"] = env_chat_mode
+
+    env_auto_del = os.environ.get("GEMINI_OFFLOAD_AUTO_DELETE_CHAT", "").strip().lower()
+    if env_auto_del in ("1", "true", "yes", "on"):
+        cfg["auto_delete_standard_chat"] = True
+    elif env_auto_del in ("0", "false", "no", "off"):
+        cfg["auto_delete_standard_chat"] = False
     return cfg
 
 

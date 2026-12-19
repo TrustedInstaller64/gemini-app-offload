@@ -4,6 +4,8 @@
   "local_override_path": "~/.config/gemini-app-offload/local.json",
   "prefer_shared_subagents_ax_helper": true,
   "auto_launch_gemini_app": true,
+  "chat_session_mode": "standard",
+  "auto_delete_standard_chat": true,
   "max_concurrency": 6,
   "default_timeout_sec": 300,
   "deep_research_timeout_sec": 900,

@@ -17,8 +17,17 @@ class _EchoAx:
     def check(self, ensure_running: bool = False) -> Dict[str, Any]:
         return {"ok": True}
 
-    def run_temp_chat(self, prompt_file: str, model_candidates: List[str], timeout_sec: float, close_window: bool = True, auto_launch: bool = True) -> Dict[str, Any]:
-        return {"ok": True, "model_actual": model_candidates[0], "response": "CLEAN_OUTPUT"}
+    def run_temp_chat(
+        self,
+        prompt_file: str,
+        model_candidates: List[str],
+        timeout_sec: float,
+        close_window: bool = True,
+        auto_launch: bool = True,
+        session_mode: str = "temporary",
+        delete_chat: bool = False,
+    ) -> Dict[str, Any]:
+        return {"ok": True, "model_actual": model_candidates[0], "session_mode": session_mode, "chat_deleted": delete_chat, "response": "CLEAN_OUTPUT"}
 
 
 class TestMathCrosscheckAndHallucinationGuards(unittest.TestCase):
