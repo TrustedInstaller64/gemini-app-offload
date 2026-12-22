@@ -16,6 +16,8 @@ from lib.router import (
     evaluate_review_tier,
     load_settings,
     model_matches_target,
+    normalize_task_mode_candidates,
+    parse_model_spec,
     parse_verbal_override,
 )
 from lib.rules_catalog import RULES_BY_ID, RULES_BY_NUMBER, RULES_LIST, get_rule
@@ -205,6 +207,32 @@ class TestRulesAndRouter(unittest.TestCase):
         self.assertTrue(model_matches_target("自动", "Auto", is_task_mode=False))
         self.assertTrue(model_matches_target("Hydrogen", "Hydrogen Low", is_task_mode=False))
         self.assertFalse(model_matches_target("Hydrogen 高", "Hydrogen", is_task_mode=False))
+        # 氦 / Helium 与 碳/氖/氢/氦 同构解析
+        self.assertEqual(parse_model_spec("氦"), ("helium", "default"))
+        self.assertEqual(parse_model_spec("Helium High"), ("helium", "high"))
+        self.assertEqual(parse_model_spec("碳 高"), ("carbon", "high"))
+        self.assertEqual(parse_model_spec("氖 中"), ("neon", "medium"))
+        self.assertEqual(parse_model_spec("氢"), ("hydrogen", "default"))
+        self.assertTrue(model_matches_target("氦", "Helium", is_task_mode=True))
+        self.assertTrue(model_matches_target("氦", "Helium High", is_task_mode=True))
+        self.assertFalse(model_matches_target("氦", "Hydrogen", is_task_mode=True))
+
+    def test_normalize_task_mode_candidates_strips_thinking_and_auto(self) -> None:
+        self.assertEqual(
+            normalize_task_mode_candidates(["Carbon High", "Carbon 高", "Auto", "自动", "Neon Medium", "氦", "Helium 高"]),
+            ["Carbon", "Neon", "Helium"],
+        )
+        self.assertEqual(normalize_task_mode_candidates(["Auto", "自动", ""]), [])
+        self.assertEqual(normalize_task_mode_candidates(None), [])
+
+    def test_rules_r24_to_r29_include_helium_fallback(self) -> None:
+        for num in range(24, 30):
+            r = get_rule(num)
+            all_models = list(r["primary_models"]) + list(r["peer_fallback_models"])
+            for stage in r.get("pipeline_stages") or []:
+                all_models.extend(stage.get("models") or [])
+            self.assertIn("Hydrogen", all_models, msg=f"R{num} should reference Hydrogen")
+            self.assertIn("Helium", all_models, msg=f"R{num} should include Helium fallback")
 
     def test_load_settings_chat_session_mode_defaults_and_env_override(self) -> None:
         old_mode = os.environ.pop("GEMINI_OFFLOAD_CHAT_MODE", None)

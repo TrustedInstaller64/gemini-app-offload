@@ -67,8 +67,21 @@ _ZH_TIER_MAP = [
     ("低", " low "),
     ("标准", " low "),
     ("自动", " auto "),
+    ("碳", " carbon "),
+    ("氖", " neon "),
+    ("氢", " hydrogen "),
+    ("氦", " helium "),
 ]
-_KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "auto", "pro", "flash", "ultra"}
+_KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "helium", "auto", "pro", "flash", "ultra"}
+_CANONICAL_FAMILY_DISPLAY = {
+    "carbon": "Carbon",
+    "neon": "Neon",
+    "hydrogen": "Hydrogen",
+    "helium": "Helium",
+    "pro": "Pro",
+    "flash": "Flash",
+    "ultra": "Ultra",
+}
 
 
 def parse_model_spec(raw: str) -> Tuple[str, str]:
@@ -114,6 +127,19 @@ def model_matches_target(actual: str, target: str, is_task_mode: bool = False) -
     if t_tier in ("high", "medium", "xhigh"):
         return a_tier == t_tier
     return a_tier in ("default", "low")
+
+
+def normalize_task_mode_candidates(candidates: Optional[List[str]]) -> List[str]:
+    """任务模式强制剥离思考深度后缀、过滤 auto 并按模型族保序去重为纯模型名。"""
+    result: List[str] = []
+    seen: set[str] = set()
+    for raw in candidates or []:
+        fam, _tier = parse_model_spec(str(raw or ""))
+        if not fam or fam == "auto" or fam in seen:
+            continue
+        seen.add(fam)
+        result.append(_CANONICAL_FAMILY_DISPLAY.get(fam, fam.capitalize()))
+    return result
 
 
 # MARK: - 口头强制覆盖指令解析
