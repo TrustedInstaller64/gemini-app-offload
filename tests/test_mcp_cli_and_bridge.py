@@ -299,14 +299,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             bundled.write_text("#!/bin/sh\necho bundled\n", encoding="utf-8")
             bundled.chmod(0o755)
 
-            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.2.1）必须自动回退 bundled
+            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.2.2）必须自动回退 bundled
             old_sub = root / "old-subagents"
             (old_sub / "bin").mkdir(parents=True)
             (old_sub / "lib").mkdir(parents=True)
             (old_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             old_bin = old_sub / "bin" / "gemini-ax-subagent"
             old_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.0\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.1\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -318,14 +318,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(src_old, "bundled_offload")
             self.assertEqual(chosen_old, bundled)
 
-            # 2. 新版升级后 gemini-ax-subagent（>= 1.2.1 且含全部 6 项必需子命令）必须优先共享复用
+            # 2. 新版升级后 gemini-ax-subagent（>= 1.2.2 且含全部 6 项必需子命令）必须优先共享复用
             new_sub = root / "new-subagents"
             (new_sub / "bin").mkdir(parents=True)
             (new_sub / "lib").mkdir(parents=True)
             (new_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             new_bin = new_sub / "bin" / "gemini-ax-subagent"
             new_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.1\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.2\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -355,7 +355,7 @@ class TestMcpCliAndBridge(unittest.TestCase):
             bridge.save_task_pool(str(ws), ["sidebar.conversation.c_test1076"])
 
             class _FakeAx:
-                def dispatch_task_slot(self, conv_id, prompt_file, model_candidates, auto_launch=True):
+                def dispatch_task_slot(self, conv_id, prompt_file, model_candidates, mount_dir="", auto_launch=True):
                     return {
                         "ok": True,
                         "conv_id": conv_id,
@@ -383,9 +383,12 @@ class TestMcpCliAndBridge(unittest.TestCase):
                 timeout_sec=30.0,
             )
             self.assertFalse(res["ok"])
+            self.assertEqual(res.get("code"), 18)
+            self.assertTrue(res.get("slot_evicted"))
             self.assertIn("1076", res.get("error", ""))
             self.assertNotEqual(res.get("status"), "blocked_by_readonly_safety_gate")
             self.assertEqual(bridge.load_active_leases(), {})
+            self.assertEqual(bridge.load_task_pool(), {})
 
     def test_review_3x_serializes_inproc_window_calls_without_overlap(self) -> None:
         import threading
@@ -473,6 +476,30 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertTrue(r_tmp["ok"])
             self.assertNotIn("--standard-chat", r_tmp["args"])
             self.assertNotIn("--delete-chat", r_tmp["args"])
+
+            r_disp = backend.dispatch_task_slot(
+                conv_id="sidebar.conversation.slot_x",
+                prompt_file=str(pfile),
+                model_candidates=["Carbon", "Neon"],
+                mount_dir=str(root),
+            )
+            self.assertTrue(r_disp["ok"])
+            self.assertIn("--mount-dir", r_disp["args"])
+            self.assertIn(str(root), r_disp["args"])
+
+    def test_subagents_bridge_evict_task_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = str(root / "ws")
+            Path(ws).mkdir()
+            bridge = SubagentsBridge(shared_state_dir=root / "shared", subagents_dir=root / "none")
+            bridge.save_task_pool(ws, ["sidebar.conversation.bad1", "sidebar.conversation.good2"])
+            self.assertTrue(bridge.evict_task_slot("sidebar.conversation.bad1", mount_dir=ws))
+            self.assertFalse(bridge.evict_task_slot("sidebar.conversation.bad1", mount_dir=ws))
+            norm_ws = str(Path(ws).resolve())
+            self.assertEqual(bridge.load_task_pool(), {norm_ws: ["sidebar.conversation.good2"]})
+            self.assertTrue(bridge.evict_task_slot("sidebar.conversation.good2"))
+            self.assertEqual(bridge.load_task_pool(), {})
 
 
 if __name__ == "__main__":

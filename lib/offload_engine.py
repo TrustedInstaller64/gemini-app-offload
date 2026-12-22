@@ -31,6 +31,7 @@ from .router import (
     evaluate_deep_research_boundary,
     evaluate_review_tier,
     load_settings,
+    normalize_task_mode_candidates,
 )
 from .rules_catalog import RULES_BY_ID, get_rule
 from .subagents_bridge import (
@@ -227,9 +228,12 @@ class SubprocessOffloadAxBackend:
         conv_id: str,
         prompt_file: str,
         model_candidates: Optional[List[str]] = None,
+        mount_dir: str = "",
         auto_launch: bool = True,
     ) -> Dict[str, Any]:
         args = ["dispatch-task-slot", "--conv-id", conv_id, "--prompt-file", prompt_file]
+        if mount_dir:
+            args.extend(["--mount-dir", mount_dir])
         if model_candidates:
             args.extend(["--model", ",".join(model_candidates)])
         if not auto_launch:
@@ -547,30 +551,55 @@ class OffloadEngine:
             + (f"【参考目录】{workspace_dir}\n\n" if workspace_dir else "")
             + prompt.strip()
         )
+        task_models = normalize_task_mode_candidates(models or ["Carbon", "Neon"]) or ["Carbon", "Neon"]
+        target_mount = workspace_dir or mount_dir
         pfile = self._write_prompt_file(wrapped, prefix=f"task_{rule_id.lower()}")
         try:
             disp = self.ax.dispatch_task_slot(
                 conv_id=conv_id,
                 prompt_file=pfile,
-                model_candidates=models or ["Carbon", "Neon"],
+                model_candidates=task_models,
+                mount_dir=target_mount,
                 auto_launch=self.auto_launch,
             )
             if not disp.get("ok"):
-                return {"ok": False, "rule_id": rule_id, "conv_id": conv_id, "error": disp.get("error") or "任务槽位派发失败"}
+                evicted = False
+                if disp.get("code") == 13 and not disp.get("in_progress"):
+                    evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
+                return {
+                    "ok": False,
+                    "code": disp.get("code"),
+                    "rule_id": rule_id,
+                    "conv_id": conv_id,
+                    "slot_evicted": evicted,
+                    "error": disp.get("error") or "任务槽位派发失败",
+                }
 
             baseline = str(disp.get("last_assistant_text") or "").strip()
             deadline = time.monotonic() + t_sec
             while time.monotonic() < deadline:
                 poll = self.ax.poll_task_slot(conv_id=conv_id)
                 if not poll.get("ok"):
-                    return {"ok": False, "rule_id": rule_id, "conv_id": conv_id, "error": poll.get("error") or "轮询槽位失败"}
+                    evicted = False
+                    if poll.get("code") == 18:
+                        evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
+                    return {
+                        "ok": False,
+                        "code": poll.get("code"),
+                        "rule_id": rule_id,
+                        "conv_id": conv_id,
+                        "slot_evicted": evicted,
+                        "error": poll.get("error") or "轮询槽位失败",
+                    }
 
                 if poll.get("conv_found") is False:
+                    evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
                     return {
                         "ok": False,
                         "rule_id": rule_id,
                         "conv_id": conv_id,
                         "status": "slot_not_found",
+                        "slot_evicted": evicted,
                         "error": f"侧边栏未找到预建任务槽位 {conv_id}，请重新初始化任务池",
                     }
 
@@ -787,10 +816,13 @@ class OffloadEngine:
                 "严禁篡改任何数据、条款号、代码标识符或技术事实。\n\n"
                 f"{r1.get('response', '')}"
             )
+            s2_models = list(s2["models"])
+            s2_primary = s2_models[:-1] if len(s2_models) > 1 else s2_models
+            s2_peer = s2_models[-1:] if len(s2_models) > 1 else []
             r2 = self.run_temp_chat_with_resilience(
                 prompt=s2_prompt,
-                primary_models=s2["models"][:1],
-                peer_fallback_models=s2["models"][1:],
+                primary_models=s2_primary,
+                peer_fallback_models=s2_peer,
                 rule_id=rid,
                 channel=channel,
                 timeout_sec=timeout_sec,
@@ -1104,7 +1136,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.2.1",
+            "version": "1.2.2",
             "rules_registered": len(RULES_BY_ID),
             "chat_session_mode": self.chat_session_mode,
             "auto_delete_standard_chat": self.auto_delete_standard_chat,

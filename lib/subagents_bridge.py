@@ -34,7 +34,7 @@ REQUIRED_AX_SUBCOMMANDS = (
     "test-model-match",
 )
 
-MIN_SHARED_AX_VERSION = (1, 2, 1)
+MIN_SHARED_AX_VERSION = (1, 2, 2)
 
 
 def _parse_semver(raw: str) -> Tuple[int, int, int]:
@@ -159,7 +159,7 @@ def resolve_offload_state_dir(settings: Optional[Dict[str, Any]] = None) -> Path
 
 
 def probe_ax_binary_capabilities(ax_bin: Path) -> Dict[str, Any]:
-    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令且满足最低版本要求（>= 1.2.1）。"""
+    """零 GUI 依赖探测原生 AX 助手二进制是否支持全部必需子命令且满足最低版本要求（>= 1.2.2）。"""
     if not ax_bin.is_file() or not os.access(str(ax_bin), os.X_OK):
         return {"compatible": False, "missing": list(REQUIRED_AX_SUBCOMMANDS), "reason": "binary_missing_or_not_executable"}
     try:
@@ -345,6 +345,34 @@ class SubagentsBridge:
             pool[norm_mount] = merged
             _atomic_write_json(self.shared_state_dir / "task_pool.json", pool)
             return pool
+
+    def evict_task_slot(self, conv_id: str, mount_dir: str = "") -> bool:
+        """从共享 task_pool.json 中原子驱逐损坏或丢失的槽位，并同步清理其租约。"""
+        cid = (conv_id or "").strip()
+        if not cid:
+            return False
+        norm_mount = str(Path(os.path.expanduser(mount_dir)).resolve()) if mount_dir else ""
+        removed = False
+        with self._pool_file_lock():
+            pool = self.load_task_pool()
+            for key in list(pool.keys()):
+                if norm_mount and key != mount_dir and str(Path(os.path.expanduser(key)).resolve()) != norm_mount:
+                    continue
+                slots = pool.get(key) or []
+                remaining = [s for s in slots if s != cid]
+                if len(remaining) != len(slots):
+                    removed = True
+                    if remaining:
+                        pool[key] = remaining
+                    else:
+                        pool.pop(key, None)
+            if removed:
+                _atomic_write_json(self.shared_state_dir / "task_pool.json", pool)
+            leases = self._load_leases_unlocked()
+            if cid in leases:
+                leases.pop(cid, None)
+                self._save_leases_unlocked(leases)
+        return removed
 
     def _load_leases_unlocked(self) -> Dict[str, Dict[str, Any]]:
         path = self.shared_state_dir / "slot_leases.json"

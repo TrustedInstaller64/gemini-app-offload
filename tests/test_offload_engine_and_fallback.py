@@ -67,8 +67,17 @@ class FakeAxBackend:
             return self.canvas_handler(**kwargs)
         return {"ok": True, "model_actual": "Carbon High", "response": "\\begin{tikzpicture}\\end{tikzpicture}", "canvas_content": "\\begin{tikzpicture}\\end{tikzpicture}", "canvas_mode": "code"}
 
-    def dispatch_task_slot(self, conv_id: str, prompt_file: str, model_candidates: List[str] | None = None, auto_launch: bool = True) -> Dict[str, Any]:
-        self.calls.append({"op": "dispatch_task_slot", "conv_id": conv_id, "models": model_candidates})
+    def dispatch_task_slot(
+        self,
+        conv_id: str,
+        prompt_file: str,
+        model_candidates: List[str] | None = None,
+        mount_dir: str = "",
+        auto_launch: bool = True,
+    ) -> Dict[str, Any]:
+        self.calls.append({"op": "dispatch_task_slot", "conv_id": conv_id, "models": model_candidates, "mount_dir": mount_dir})
+        if hasattr(self, "dispatch_handler") and self.dispatch_handler:
+            return self.dispatch_handler(conv_id=conv_id, prompt_file=prompt_file, model_candidates=model_candidates, mount_dir=mount_dir)
         return {"ok": True, "conv_id": conv_id, "last_assistant_text": "OLD"}
 
     def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
@@ -252,7 +261,7 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         self.engine.execute_offload(prompt="润色注释", rule_id="R24")
         st = self.engine.get_status(check_ax=True)
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "1.2.1")
+        self.assertEqual(st["version"], "1.2.2")
         self.assertEqual(st["rules_registered"], 30)
         self.assertEqual(st["chat_session_mode"], "standard")
         self.assertTrue(st["auto_delete_standard_chat"])
@@ -298,11 +307,16 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         Path(ws).mkdir()
         self.bridge.save_task_pool(ws, ["sidebar.conversation.e1"])
 
-        # 1. conv_found=False 早退
+        # 1. conv_found=False 早退并自动驱逐坏槽位
         self.ax.poll_sequence = [{"ok": True, "conv_found": False}]
         r1 = self.engine.execute_offload(prompt="浅层侦察", rule_id="R06", workspace_dir=ws)
         self.assertFalse(r1["ok"])
         self.assertEqual(r1["status"], "slot_not_found")
+        self.assertTrue(r1.get("slot_evicted"))
+        self.assertEqual(self.bridge.load_task_pool(), {})
+
+        # 重新注册槽位继续验证其余分支
+        self.bridge.save_task_pool(ws, ["sidebar.conversation.e2"])
 
         # 2. rate_limited 早退
         self.ax.poll_sequence = [{"ok": True, "conv_found": True, "rate_limited": True}]
@@ -324,6 +338,37 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         r4 = self.engine.execute_offload(prompt="浅层侦察", rule_id="R06", workspace_dir=ws)
         self.assertTrue(r4["ok"])
         self.assertEqual(r4["response"], "REAL_ASSISTANT_SUMMARY")
+
+    def test_readonly_task_slot_passes_mount_dir_strips_thinking_and_evicts_on_code13(self) -> None:
+        ws = str(self.root / "ws_mount")
+        Path(ws).mkdir()
+        self.bridge.save_task_pool(ws, ["sidebar.conversation.m1", "sidebar.conversation.m2"])
+
+        res = self.engine._run_readonly_task_slot(
+            prompt="检查目录",
+            rule_id="R06",
+            workspace_dir=ws,
+            models=["Carbon High", "Carbon 高", "Auto", "Neon Medium", "氦"],
+        )
+        self.assertTrue(res["ok"])
+        disp_call = [c for c in self.ax.calls if c["op"] == "dispatch_task_slot"][-1]
+        self.assertEqual(disp_call["mount_dir"], ws)
+        self.assertEqual(disp_call["models"], ["Carbon", "Neon", "Helium"])
+
+        # disp code=13 且非 in_progress 自动驱逐坏槽位
+        self.ax.dispatch_handler = lambda **_kw: {"ok": False, "code": 13, "error": "目录未关联"}
+        r_bad = self.engine._run_readonly_task_slot(prompt="检查", rule_id="R06", workspace_dir=ws)
+        self.assertFalse(r_bad["ok"])
+        self.assertTrue(r_bad.get("slot_evicted"))
+        norm_ws = str(Path(ws).resolve())
+        self.assertEqual(self.bridge.load_task_pool().get(norm_ws), ["sidebar.conversation.m2"])
+
+        # disp code=13 但 in_progress=True 时仅报错不误驱逐
+        self.ax.dispatch_handler = lambda **_kw: {"ok": False, "code": 13, "in_progress": True, "error": "运行中"}
+        r_busy = self.engine._run_readonly_task_slot(prompt="检查", rule_id="R06", workspace_dir=ws)
+        self.assertFalse(r_busy["ok"])
+        self.assertFalse(r_busy.get("slot_evicted"))
+        self.assertEqual(self.bridge.load_task_pool().get(norm_ws), ["sidebar.conversation.m2"])
 
 
 if __name__ == "__main__":
