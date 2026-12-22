@@ -287,7 +287,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "title": "写作、中英技术翻译、注释文案润色与降 AIGC 率（去 AI 腔）",
         "category": "writing",
         "channel": "temp_chat_single",
-        "primary_models": ["Hydrogen"],
+        "primary_models": ["Hydrogen", "Helium"],
         "peer_fallback_models": ["Carbon"],
         "pipeline_stages": [],
         "keep_local_boundary": "严禁篡改代码块、技术标识符与实测数字",
@@ -303,7 +303,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "peer_fallback_models": ["Carbon High", "Carbon 高"],
         "pipeline_stages": [
             {"stage": "outline", "models": ["Neon High", "Neon 高", "Carbon High", "Carbon 高"], "role": "结构化逻辑与变更提炼"},
-            {"stage": "polish", "models": ["Hydrogen", "Carbon"], "role": "自然克制技术行文润色"},
+            {"stage": "polish", "models": ["Hydrogen", "Helium", "Carbon"], "role": "自然克制技术行文润色"},
         ],
         "keep_local_boundary": "双段流水线，禁止凭空编造未提交变更",
         "guards": [],
@@ -318,7 +318,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "peer_fallback_models": ["Carbon High", "Carbon 高"],
         "pipeline_stages": [
             {"stage": "skeleton", "models": ["Neon High", "Neon 高", "Carbon High", "Carbon 高"], "role": "约束边界与边界条件骨架设计"},
-            {"stage": "polish", "models": ["Hydrogen", "Carbon"], "role": "精炼去套话表达"},
+            {"stage": "polish", "models": ["Hydrogen", "Helium", "Carbon"], "role": "精炼去套话表达"},
         ],
         "keep_local_boundary": "落盘写入插件仓留 AGY",
         "guards": [],
@@ -333,7 +333,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "peer_fallback_models": ["Carbon High", "Carbon 高"],
         "pipeline_stages": [
             {"stage": "critique", "models": ["Neon High", "Neon 高", "Carbon High", "Carbon 高"], "role": "硬核审稿漏洞定位与证据反驳提纲"},
-            {"stage": "polish", "models": ["Hydrogen", "Carbon"], "role": "礼貌专业学术回复信润色"},
+            {"stage": "polish", "models": ["Hydrogen", "Helium", "Carbon"], "role": "礼貌专业学术回复信润色"},
         ],
         "keep_local_boundary": "禁止编造未做实验数据",
         "guards": [],
@@ -345,7 +345,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "category": "academic",
         "channel": "temp_chat_single",
         "primary_models": ["Carbon"],
-        "peer_fallback_models": ["Hydrogen"],
+        "peer_fallback_models": ["Hydrogen", "Helium"],
         "pipeline_stages": [],
         "keep_local_boundary": "DOI 真伪核验必须走本地 CrossRef/OpenAlex 脚本",
         "guards": ["forbid_doi_fabrication"],
@@ -360,7 +360,7 @@ RULES_LIST: List[Dict[str, Any]] = [
         "peer_fallback_models": ["Carbon High", "Carbon 高"],
         "pipeline_stages": [
             {"stage": "risk_audit", "models": ["Neon High", "Neon 高", "Carbon High", "Carbon 高"], "role": "合同条款风险排雷与证据链梳理"},
-            {"stage": "draft", "models": ["Hydrogen", "Carbon"], "role": "规范正式法律文书排版行文"},
+            {"stage": "draft", "models": ["Hydrogen", "Helium", "Carbon"], "role": "规范正式法律文书排版行文"},
         ],
         "keep_local_boundary": "涉中国现行法条必须先经本地离线权威法条库核验并注入原文",
         "guards": ["require_verified_cn_law"],
