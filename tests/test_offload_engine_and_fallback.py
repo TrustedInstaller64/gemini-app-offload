@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
 
 from lib.offload_engine import OffloadEngine
-from lib.subagents_bridge import SubagentsBridge, compute_card_fingerprint
+from lib.subagents_bridge import MIN_SHARED_AX_VERSION, SubagentsBridge, compute_card_fingerprint
 
 
 class FakeAxBackend:
@@ -281,11 +282,44 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["fallback_action"], "pause_and_ask_user")
 
+    def test_deep_research_defaults_and_normalizes_phase_to_auto_and_v131_contracts(self) -> None:
+        # 1. 省略 phase 默认透传 "auto" 并写入 prompt_file
+        r_default = self.engine.execute_deep_research(topic="对比主流开源分布式存储系统架构", strategy="native")
+        self.assertTrue(r_default["ok"])
+        self.assertEqual(r_default["phase"], "auto")
+        call_default = self.ax.calls[-1]
+        self.assertEqual(call_default["op"], "run_deep_research")
+        self.assertEqual(call_default["phase"], "auto")
+        self.assertTrue(call_default["prompt_file"])
+        self.assertTrue(call_default["close_window"])
+
+        # 2. 空字符串与未知 phase 统一归一为 "auto"
+        for raw_phase in ("", "   ", "invalid_phase"):
+            r_norm = self.engine.execute_deep_research(
+                topic="对比主流开源向量数据库",
+                strategy="native",
+                phase=raw_phase,
+            )
+            self.assertTrue(r_norm["ok"])
+            self.assertEqual(r_norm["phase"], "auto")
+            call_norm = self.ax.calls[-1]
+            self.assertEqual(call_norm["phase"], "auto")
+            self.assertTrue(call_norm["prompt_file"])
+            self.assertTrue(call_norm["close_window"])
+
+        # 3. 校验 v1.3.1 全局版本与 MIN_SHARED_AX_VERSION 契约
+        repo_root = Path(__file__).resolve().parent.parent
+        pj = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pj["version"], "1.3.1")
+        self.assertEqual(MIN_SHARED_AX_VERSION, (1, 3, 1))
+        swift_src = (repo_root / "src" / "ax_offload_helper.swift").read_text(encoding="utf-8")
+        self.assertIn('let kHelperVersion = "1.3.1"', swift_src)
+
     def test_get_status_reports_ledger_and_bridge_fields(self) -> None:
         self.engine.execute_offload(prompt="润色注释", rule_id="R24")
         st = self.engine.get_status(check_ax=True)
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "1.3.0")
+        self.assertEqual(st["version"], "1.3.1")
         self.assertEqual(st["rules_registered"], 30)
         self.assertEqual(st["chat_session_mode"], "standard")
         self.assertTrue(st["auto_delete_standard_chat"])

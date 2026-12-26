@@ -12,7 +12,7 @@ from pathlib import Path
 
 from lib.offload_engine import OffloadEngine
 from lib.schema_cleaner import validate_mcp_tools_schema
-from lib.subagents_bridge import SubagentsBridge
+from lib.subagents_bridge import MIN_SHARED_AX_VERSION, SubagentsBridge
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MCP_BIN = REPO_ROOT / "bin" / "gemini-offload-mcp"
@@ -62,15 +62,20 @@ class TestMcpCliAndBridge(unittest.TestCase):
             resps = {r["id"]: r for r in (json.loads(ln) for ln in cp.stdout.splitlines() if ln.strip())}
             self.assertEqual(set(resps.keys()), {1, 2, 3, 4, 5})
 
+            self.assertEqual(resps[1]["result"]["serverInfo"]["version"], "1.3.1")
             tools = resps[3]["result"]["tools"]
             self.assertEqual(len(tools), 6)
             self.assertEqual(validate_mcp_tools_schema(tools), [])
+            dr_tool = next(t for t in tools if t["name"] == "offload_deep_research")
+            self.assertIn("auto", dr_tool["inputSchema"]["properties"]["phase"]["description"])
+            self.assertIn("开始研究", dr_tool["inputSchema"]["properties"]["phase"]["description"])
 
             decide_obj = json.loads(resps[4]["result"]["content"][0]["text"])
             self.assertEqual(decide_obj["rule_id"], "R28")
 
             status_obj = json.loads(resps[5]["result"]["content"][0]["text"])
             self.assertTrue(status_obj["ok"])
+            self.assertEqual(status_obj["version"], "1.3.1")
             self.assertEqual(status_obj["rules_registered"], 30)
 
     def test_mcp_content_length_framing_compatibility(self) -> None:
@@ -293,20 +298,21 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(dev_res["decision"], "needs_human")
 
     def test_subagents_bridge_probes_and_selects_compatible_shared_ax_binary(self) -> None:
+        self.assertEqual(MIN_SHARED_AX_VERSION, (1, 3, 1))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bundled = root / "bundled-ax"
             bundled.write_text("#!/bin/sh\necho bundled\n", encoding="utf-8")
             bundled.chmod(0o755)
 
-            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.3.0）必须自动回退 bundled
+            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.3.1，含 1.3.0）必须自动回退 bundled
             old_sub = root / "old-subagents"
             (old_sub / "bin").mkdir(parents=True)
             (old_sub / "lib").mkdir(parents=True)
             (old_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             old_bin = old_sub / "bin" / "gemini-ax-subagent"
             old_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.2\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.3.0\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -318,14 +324,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(src_old, "bundled_offload")
             self.assertEqual(chosen_old, bundled)
 
-            # 2. 新版升级后 gemini-ax-subagent（>= 1.3.0 且含全部 6 项必需子命令）必须优先共享复用
+            # 2. 新版升级后 gemini-ax-subagent（>= 1.3.1 且含全部 6 项必需子命令）必须优先共享复用
             new_sub = root / "new-subagents"
             (new_sub / "bin").mkdir(parents=True)
             (new_sub / "lib").mkdir(parents=True)
             (new_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             new_bin = new_sub / "bin" / "gemini-ax-subagent"
             new_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.3.0\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.3.1\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )

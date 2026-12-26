@@ -2,7 +2,7 @@
 
 职责：
 1. 统一调度单步临时对话、双段流水线（Neon High -> Hydrogen）、3 路防过度审查盲审集群、
-   6 路正反双盲证伪池、6 路批量逆向伪代码还原、原生 Deep Research 两段式核对开跑、
+   6 路正反双盲证伪池、6 路批量逆向伪代码还原、原生 Deep Research 一键自动点击开跑（可选两段式核对）、
    Canvas 源码提取与只读任务槽位执行；
 2. 强制执行 #28（禁编造 DOI）与 #29（中国法条先查本地离线库）防幻觉硬门禁；
 3. 内置限流指数退避（5s -> 15s -> 45s）、同级模型内部回退与护额式分级回退（<2k vs >=2k tokens）；
@@ -1030,20 +1030,23 @@ class OffloadEngine:
                 "workers": outcomes,
             }
 
-        # 规则 #02：对话模式原生 Deep Research（两段式 plan / confirm / auto）
+        # 规则 #02：对话模式原生 Deep Research（默认 phase="auto" 一键自动点击开跑；按需支持 plan / confirm 两段式）
+        effective_phase = (phase or "auto").strip().lower()
+        if effective_phase not in ("auto", "plan", "confirm"):
+            effective_phase = "auto"
         t_sec = float(timeout_sec if timeout_sec is not None else self.settings.get("deep_research_timeout_sec", 900))
-        pfile = self._write_prompt_file(topic.strip(), prefix="dr_topic") if phase in ("plan", "auto") else ""
+        pfile = self._write_prompt_file(topic.strip(), prefix="dr_topic") if effective_phase in ("plan", "auto") else ""
         efile = self._write_prompt_file(edit_plan_prompt.strip(), prefix="dr_edit") if edit_plan_prompt.strip() else ""
         try:
             with self._inproc_window_lock:
                 res = self.ax.run_deep_research(
-                    phase=phase,
+                    phase=effective_phase,
                     prompt_file=pfile,
                     conv_id=conv_id,
                     edit_prompt_file=efile,
                     model_candidates=["Carbon High", "Carbon 高", "Neon High", "Neon 高"],
                     timeout_sec=t_sec,
-                    close_window=(phase != "plan"),
+                    close_window=(effective_phase != "plan"),
                     auto_launch=self.auto_launch,
                 )
             if res.get("quota_exhausted"):
@@ -1053,10 +1056,10 @@ class OffloadEngine:
                     rule_id="R02",
                     micro_ceiling=self.micro_token_ceiling,
                 )
-                return {**res, "rule_id": "R02", "strategy": "native", **fb}
-            if res.get("ok") and phase != "plan":
+                return {**res, "rule_id": "R02", "strategy": "native", "phase": effective_phase, **fb}
+            if res.get("ok") and effective_phase != "plan":
                 self._record_savings("R02", "deep_research_native", topic, str(res.get("response") or ""))
-            return {**res, "rule_id": "R02", "strategy": "native", "phase": phase}
+            return {**res, "rule_id": "R02", "strategy": "native", "phase": effective_phase}
         finally:
             self._cleanup_file(pfile)
             self._cleanup_file(efile)
@@ -1191,7 +1194,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.3.0",
+            "version": "1.3.1",
             "rules_registered": len(RULES_BY_ID),
             "chat_session_mode": self.chat_session_mode,
             "auto_delete_standard_chat": self.auto_delete_standard_chat,

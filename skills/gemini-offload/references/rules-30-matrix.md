@@ -6,7 +6,7 @@
 | 编号 | 规则 ID | 适用场景说明 | 目标通道 | 模型与备选配置 | 本地保留边界与安全门禁 |
 | :---: | :--- | :--- | :--- | :--- | :--- |
 | #01 | `R01` | 对 `/deep-research` 命令执行动态路由判定与拦截。 | `router`（`PreToolUse` Hook） | 按边界自动路由（默认 `Carbon High`，备选 `Neon High`） | 当任务涉及私有鉴权 MCP、本机源码或逆向分析、离线权威数据库，或用户显式指定本地执行时，路由放行至 Antigravity 本地处理；关闭插件后系统自动恢复原生工作流。 |
-| #02 | `R02` | 执行纯公网广域全景调研、竞品横向对比或文献综述。 | `deep_research_native` | `Carbon High`（备选 `Neon High`，配合研究模式与 Canvas） | 执行两段式流程：系统先在 `plan` 阶段生成研究计划并由 Antigravity 核对，确认后再执行 `confirm` 阶段并回收 Canvas 报告。 |
+| #02 | `R02` | 执行纯公网广域全景调研、竞品横向对比或文献综述。 | `deep_research_native` | `Carbon High`（备选 `Neon High`，配合研究模式与 Canvas） | 默认调用 `offload_deep_research(topic=..., strategy="native", phase="auto")`（或省略 `phase`）一键自动点击「开始研究」并回收 Canvas 完整报告；仅用户明确要求先审阅计划时才使用 `phase="plan"` -> `phase="confirm"` 两段式流程。 |
 | #03 | `R03` | 对纯公网政策条款、配额弃用公告或争议事实进行证伪核查。 | `temp_chat_blind_6x` | 6 路并发 `Carbon High`（备选 `Neon High`） | 系统针对最多 3 条命题分别发起正反双盲独立核验投票，最终仅采信获得正反交叉证实的公开事实。 |
 | #04 | `R04` | 执行编码前架构方案挑刺，以及不超过 300 行的自包含小规模 Diff 盲审。 | `temp_chat_review_3x` | 3 路并发 `Carbon High`（备选 `Neon High`） | 请求中注入防过度审查校准准则；常规结案审查与 Fork 分支合入 `main` 终审保留在 Antigravity 本地 `code-reviewer`，大型重构审查保留在本地 16 路集群。 |
 | #05 | `R05` | 进行跨本地多文件开发中途初审预筛与历史静态走查。 | `task_readonly` | 任务模式 `Carbon`（备选 `Neon`） | 引擎标记 `advisory_only=true`，输出结果仅作为开发过程中的预筛参考，不可替代合入前的终审门禁。 |

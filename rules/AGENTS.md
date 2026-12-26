@@ -13,7 +13,7 @@
 - **四级代码审查边界**：常规结案与 Fork 合入 `main` 终审保留在 AGY `code-reviewer`；大型架构重构重审保留在 AGY 16 路集群；仅编码前方案挑刺、`<=300` 行自包含小 Diff 盲审（#04）与跨文件开发中途初审预筛（#05）可调用 `offload_review`。
 
 ## 3. 五类分流入口
-1. **`/deep-research` 与公网深度调研（#01/#02/#03）**：未命中私有 MCP、本机源码或逆向、离线权威库或本地覆盖指令的纯公网课题，自动转调 `offload_deep_research`（广域综述选 `native` 两段式核对与 Canvas 提取；争议或政策证伪选 `dual_blind` 6 路正反双盲）。关闭本插件即自动恢复原有本地工作流。
+1. **`/deep-research` 与公网深度调研（#01/#02/#03）**：未命中私有 MCP、本机源码或逆向、离线权威库或本地覆盖指令的纯公网课题，自动转调 `offload_deep_research`（广域综述选 `native` 默认 `phase="auto"` 自动点击「开始研究」并回收 Canvas 报告，仅需人工审计划时传 `plan`/`confirm`；争议或政策证伪选 `dual_blind` 6 路正反双盲）。关闭本插件即自动恢复原有本地工作流。
 2. **代码预审与方案挑刺（#04/#05）**：调用 `offload_review`（`<=300` 行走 3 路 `Carbon High` 防过度审查盲审；跨文件预筛走只读任务槽位，不可替代合入终审）。
 3. **CoreAI 与大型数学异构对拍（#16）**：调用 `offload_math_crosscheck`（物理隔离轨道 A 源码，校验小尺度 `dim<=16, steps<=50, rtol<=1e-6`，实施超时、最多 2 轮纠偏与输出字节上限三重熔断）。
 4. **其余通用辅助任务（#06~#15, #17~#30）**：报错预诊、单测或样板或正则或 SQL 或跨语言草拟、逆向伪代码 6 路批量还原、截图 UI 审计与报错图 OCR（避免影响 AGY `>150k` Prompt Cache）、大 PDF 与日志只读精读、LaTeX/HTML Canvas 源码提取、`Hydrogen` 润色与降 AI 痕迹，统一调用 `offload_execute`。
