@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -245,10 +246,16 @@ class SubprocessOffloadAxBackend:
         conv_id: str,
         approve_verified_card: bool = False,
         expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
     ) -> Dict[str, Any]:
         args = ["poll-task-slot", "--conv-id", conv_id]
-        if approve_verified_card and expected_card_sha256:
+        if deny_verified_card and expected_card_sha256:
+            args.extend(["--deny-card", "--expected-card-sha256", expected_card_sha256])
+        elif approve_verified_card and expected_card_sha256:
             args.extend(["--approve-verified-card", "--expected-card-sha256", expected_card_sha256])
+            if prefer_always_allow:
+                args.append("--prefer-always-allow")
         return self._exec(args, timeout_sec=30.0)
 
 
@@ -507,6 +514,39 @@ class OffloadEngine:
         finally:
             self._cleanup_file(pfile)
 
+    def _poll_task_slot_compat(
+        self,
+        conv_id: str,
+        approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
+    ) -> Dict[str, Any]:
+        fn = self.ax.poll_task_slot
+        kwargs: Dict[str, Any] = {"conv_id": conv_id}
+        if approve_verified_card:
+            kwargs["approve_verified_card"] = True
+            kwargs["expected_card_sha256"] = expected_card_sha256
+        elif deny_verified_card:
+            kwargs["expected_card_sha256"] = expected_card_sha256
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if prefer_always_allow and (accepts_var_kw or "prefer_always_allow" in params):
+                kwargs["prefer_always_allow"] = True
+            if deny_verified_card:
+                if accepts_var_kw or "deny_verified_card" in params:
+                    kwargs["deny_verified_card"] = True
+                else:
+                    return {"ok": False, "denied_card": False, "skipped": "backend_no_deny_support"}
+        except (TypeError, ValueError):
+            if prefer_always_allow:
+                kwargs["prefer_always_allow"] = True
+            if deny_verified_card:
+                kwargs["deny_verified_card"] = True
+        return fn(**kwargs)
+
     def _run_readonly_task_slot(
         self,
         prompt: str,
@@ -631,11 +671,25 @@ class OffloadEngine:
                         workspace_root=workspace_dir or mount_dir,
                         body_truncated=bool(poll.get("confirmation_truncated")),
                     )
-                    if audit.get("decision") == "allow":
-                        sha = str(poll.get("confirmation_sha256") or compute_card_fingerprint(card_title, card_body))
-                        self.ax.poll_task_slot(conv_id=conv_id, approve_verified_card=True, expected_card_sha256=sha)
+                    sha = str(poll.get("confirmation_sha256") or compute_card_fingerprint(card_title, card_body))
+                    decision = audit.get("decision")
+                    if decision == "allow":
+                        self._poll_task_slot_compat(
+                            conv_id=conv_id,
+                            approve_verified_card=True,
+                            expected_card_sha256=sha,
+                            prefer_always_allow=(audit.get("button_tier") == "always_allow"),
+                        )
                         self.sleep_fn(0.5)
                         continue
+                    card_denied = False
+                    if decision == "block" and audit.get("auto_deny", True) and not bool(poll.get("confirmation_truncated")):
+                        deny_res = self._poll_task_slot_compat(
+                            conv_id=conv_id,
+                            deny_verified_card=True,
+                            expected_card_sha256=sha,
+                        )
+                        card_denied = bool(deny_res.get("denied_card"))
                     return {
                         "ok": False,
                         "rule_id": rule_id,
@@ -643,6 +697,7 @@ class OffloadEngine:
                         "status": "blocked_by_readonly_safety_gate",
                         "safety_audit": audit,
                         "confirmation_title": card_title,
+                        "card_denied": card_denied,
                         "error": f"只读安全门禁拦截确认卡: {audit.get('reason')}",
                     }
 
@@ -1136,7 +1191,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.2.2",
+            "version": "1.3.0",
             "rules_registered": len(RULES_BY_ID),
             "chat_session_mode": self.chat_session_mode,
             "auto_delete_standard_chat": self.auto_delete_standard_chat,
