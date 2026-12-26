@@ -2,7 +2,7 @@
 
 职责：
 1. 统一调度单步临时对话、双段流水线（Neon High -> Hydrogen）、3 路防过度审查盲审集群、
-   6 路正反双盲证伪池、6 路批量逆向伪代码还原、原生 Deep Research 两段式核对开跑、
+   6 路正反双盲证伪池、6 路批量逆向伪代码还原、原生 Deep Research 一键自动点击开跑（可选两段式核对）、
    Canvas 源码提取与只读任务槽位执行；
 2. 强制执行 #28（禁编造 DOI）与 #29（中国法条先查本地离线库）防幻觉硬门禁；
 3. 内置限流指数退避（5s -> 15s -> 45s）、同级模型内部回退与护额式分级回退（<2k vs >=2k tokens）；
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from .router import (
     evaluate_deep_research_boundary,
     evaluate_review_tier,
     load_settings,
+    normalize_task_mode_candidates,
 )
 from .rules_catalog import RULES_BY_ID, get_rule
 from .subagents_bridge import (
@@ -227,9 +229,12 @@ class SubprocessOffloadAxBackend:
         conv_id: str,
         prompt_file: str,
         model_candidates: Optional[List[str]] = None,
+        mount_dir: str = "",
         auto_launch: bool = True,
     ) -> Dict[str, Any]:
         args = ["dispatch-task-slot", "--conv-id", conv_id, "--prompt-file", prompt_file]
+        if mount_dir:
+            args.extend(["--mount-dir", mount_dir])
         if model_candidates:
             args.extend(["--model", ",".join(model_candidates)])
         if not auto_launch:
@@ -241,10 +246,16 @@ class SubprocessOffloadAxBackend:
         conv_id: str,
         approve_verified_card: bool = False,
         expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
     ) -> Dict[str, Any]:
         args = ["poll-task-slot", "--conv-id", conv_id]
-        if approve_verified_card and expected_card_sha256:
+        if deny_verified_card and expected_card_sha256:
+            args.extend(["--deny-card", "--expected-card-sha256", expected_card_sha256])
+        elif approve_verified_card and expected_card_sha256:
             args.extend(["--approve-verified-card", "--expected-card-sha256", expected_card_sha256])
+            if prefer_always_allow:
+                args.append("--prefer-always-allow")
         return self._exec(args, timeout_sec=30.0)
 
 
@@ -503,6 +514,39 @@ class OffloadEngine:
         finally:
             self._cleanup_file(pfile)
 
+    def _poll_task_slot_compat(
+        self,
+        conv_id: str,
+        approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
+    ) -> Dict[str, Any]:
+        fn = self.ax.poll_task_slot
+        kwargs: Dict[str, Any] = {"conv_id": conv_id}
+        if approve_verified_card:
+            kwargs["approve_verified_card"] = True
+            kwargs["expected_card_sha256"] = expected_card_sha256
+        elif deny_verified_card:
+            kwargs["expected_card_sha256"] = expected_card_sha256
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if prefer_always_allow and (accepts_var_kw or "prefer_always_allow" in params):
+                kwargs["prefer_always_allow"] = True
+            if deny_verified_card:
+                if accepts_var_kw or "deny_verified_card" in params:
+                    kwargs["deny_verified_card"] = True
+                else:
+                    return {"ok": False, "denied_card": False, "skipped": "backend_no_deny_support"}
+        except (TypeError, ValueError):
+            if prefer_always_allow:
+                kwargs["prefer_always_allow"] = True
+            if deny_verified_card:
+                kwargs["deny_verified_card"] = True
+        return fn(**kwargs)
+
     def _run_readonly_task_slot(
         self,
         prompt: str,
@@ -547,30 +591,55 @@ class OffloadEngine:
             + (f"【参考目录】{workspace_dir}\n\n" if workspace_dir else "")
             + prompt.strip()
         )
+        task_models = normalize_task_mode_candidates(models or ["Carbon", "Neon"]) or ["Carbon", "Neon"]
+        target_mount = workspace_dir or mount_dir
         pfile = self._write_prompt_file(wrapped, prefix=f"task_{rule_id.lower()}")
         try:
             disp = self.ax.dispatch_task_slot(
                 conv_id=conv_id,
                 prompt_file=pfile,
-                model_candidates=models or ["Carbon", "Neon"],
+                model_candidates=task_models,
+                mount_dir=target_mount,
                 auto_launch=self.auto_launch,
             )
             if not disp.get("ok"):
-                return {"ok": False, "rule_id": rule_id, "conv_id": conv_id, "error": disp.get("error") or "任务槽位派发失败"}
+                evicted = False
+                if disp.get("code") == 13 and not disp.get("in_progress"):
+                    evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
+                return {
+                    "ok": False,
+                    "code": disp.get("code"),
+                    "rule_id": rule_id,
+                    "conv_id": conv_id,
+                    "slot_evicted": evicted,
+                    "error": disp.get("error") or "任务槽位派发失败",
+                }
 
             baseline = str(disp.get("last_assistant_text") or "").strip()
             deadline = time.monotonic() + t_sec
             while time.monotonic() < deadline:
                 poll = self.ax.poll_task_slot(conv_id=conv_id)
                 if not poll.get("ok"):
-                    return {"ok": False, "rule_id": rule_id, "conv_id": conv_id, "error": poll.get("error") or "轮询槽位失败"}
+                    evicted = False
+                    if poll.get("code") == 18:
+                        evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
+                    return {
+                        "ok": False,
+                        "code": poll.get("code"),
+                        "rule_id": rule_id,
+                        "conv_id": conv_id,
+                        "slot_evicted": evicted,
+                        "error": poll.get("error") or "轮询槽位失败",
+                    }
 
                 if poll.get("conv_found") is False:
+                    evicted = self.bridge.evict_task_slot(conv_id, mount_dir=mount_dir)
                     return {
                         "ok": False,
                         "rule_id": rule_id,
                         "conv_id": conv_id,
                         "status": "slot_not_found",
+                        "slot_evicted": evicted,
                         "error": f"侧边栏未找到预建任务槽位 {conv_id}，请重新初始化任务池",
                     }
 
@@ -602,11 +671,25 @@ class OffloadEngine:
                         workspace_root=workspace_dir or mount_dir,
                         body_truncated=bool(poll.get("confirmation_truncated")),
                     )
-                    if audit.get("decision") == "allow":
-                        sha = str(poll.get("confirmation_sha256") or compute_card_fingerprint(card_title, card_body))
-                        self.ax.poll_task_slot(conv_id=conv_id, approve_verified_card=True, expected_card_sha256=sha)
+                    sha = str(poll.get("confirmation_sha256") or compute_card_fingerprint(card_title, card_body))
+                    decision = audit.get("decision")
+                    if decision == "allow":
+                        self._poll_task_slot_compat(
+                            conv_id=conv_id,
+                            approve_verified_card=True,
+                            expected_card_sha256=sha,
+                            prefer_always_allow=(audit.get("button_tier") == "always_allow"),
+                        )
                         self.sleep_fn(0.5)
                         continue
+                    card_denied = False
+                    if decision == "block" and audit.get("auto_deny", True) and not bool(poll.get("confirmation_truncated")):
+                        deny_res = self._poll_task_slot_compat(
+                            conv_id=conv_id,
+                            deny_verified_card=True,
+                            expected_card_sha256=sha,
+                        )
+                        card_denied = bool(deny_res.get("denied_card"))
                     return {
                         "ok": False,
                         "rule_id": rule_id,
@@ -614,6 +697,7 @@ class OffloadEngine:
                         "status": "blocked_by_readonly_safety_gate",
                         "safety_audit": audit,
                         "confirmation_title": card_title,
+                        "card_denied": card_denied,
                         "error": f"只读安全门禁拦截确认卡: {audit.get('reason')}",
                     }
 
@@ -787,10 +871,13 @@ class OffloadEngine:
                 "严禁篡改任何数据、条款号、代码标识符或技术事实。\n\n"
                 f"{r1.get('response', '')}"
             )
+            s2_models = list(s2["models"])
+            s2_primary = s2_models[:-1] if len(s2_models) > 1 else s2_models
+            s2_peer = s2_models[-1:] if len(s2_models) > 1 else []
             r2 = self.run_temp_chat_with_resilience(
                 prompt=s2_prompt,
-                primary_models=s2["models"][:1],
-                peer_fallback_models=s2["models"][1:],
+                primary_models=s2_primary,
+                peer_fallback_models=s2_peer,
                 rule_id=rid,
                 channel=channel,
                 timeout_sec=timeout_sec,
@@ -943,20 +1030,23 @@ class OffloadEngine:
                 "workers": outcomes,
             }
 
-        # 规则 #02：对话模式原生 Deep Research（两段式 plan / confirm / auto）
+        # 规则 #02：对话模式原生 Deep Research（默认 phase="auto" 一键自动点击开跑；按需支持 plan / confirm 两段式）
+        effective_phase = (phase or "auto").strip().lower()
+        if effective_phase not in ("auto", "plan", "confirm"):
+            effective_phase = "auto"
         t_sec = float(timeout_sec if timeout_sec is not None else self.settings.get("deep_research_timeout_sec", 900))
-        pfile = self._write_prompt_file(topic.strip(), prefix="dr_topic") if phase in ("plan", "auto") else ""
+        pfile = self._write_prompt_file(topic.strip(), prefix="dr_topic") if effective_phase in ("plan", "auto") else ""
         efile = self._write_prompt_file(edit_plan_prompt.strip(), prefix="dr_edit") if edit_plan_prompt.strip() else ""
         try:
             with self._inproc_window_lock:
                 res = self.ax.run_deep_research(
-                    phase=phase,
+                    phase=effective_phase,
                     prompt_file=pfile,
                     conv_id=conv_id,
                     edit_prompt_file=efile,
                     model_candidates=["Carbon High", "Carbon 高", "Neon High", "Neon 高"],
                     timeout_sec=t_sec,
-                    close_window=(phase != "plan"),
+                    close_window=(effective_phase != "plan"),
                     auto_launch=self.auto_launch,
                 )
             if res.get("quota_exhausted"):
@@ -966,10 +1056,10 @@ class OffloadEngine:
                     rule_id="R02",
                     micro_ceiling=self.micro_token_ceiling,
                 )
-                return {**res, "rule_id": "R02", "strategy": "native", **fb}
-            if res.get("ok") and phase != "plan":
+                return {**res, "rule_id": "R02", "strategy": "native", "phase": effective_phase, **fb}
+            if res.get("ok") and effective_phase != "plan":
                 self._record_savings("R02", "deep_research_native", topic, str(res.get("response") or ""))
-            return {**res, "rule_id": "R02", "strategy": "native", "phase": phase}
+            return {**res, "rule_id": "R02", "strategy": "native", "phase": effective_phase}
         finally:
             self._cleanup_file(pfile)
             self._cleanup_file(efile)
@@ -1104,7 +1194,7 @@ class OffloadEngine:
         return {
             "ok": True,
             "plugin": "gemini-app-offload",
-            "version": "1.2.1",
+            "version": "1.3.1",
             "rules_registered": len(RULES_BY_ID),
             "chat_session_mode": self.chat_session_mode,
             "auto_delete_standard_chat": self.auto_delete_standard_chat,

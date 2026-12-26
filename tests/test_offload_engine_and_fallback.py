@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
 
 from lib.offload_engine import OffloadEngine
-from lib.subagents_bridge import SubagentsBridge, compute_card_fingerprint
+from lib.subagents_bridge import MIN_SHARED_AX_VERSION, SubagentsBridge, compute_card_fingerprint
 
 
 class FakeAxBackend:
@@ -67,12 +68,39 @@ class FakeAxBackend:
             return self.canvas_handler(**kwargs)
         return {"ok": True, "model_actual": "Carbon High", "response": "\\begin{tikzpicture}\\end{tikzpicture}", "canvas_content": "\\begin{tikzpicture}\\end{tikzpicture}", "canvas_mode": "code"}
 
-    def dispatch_task_slot(self, conv_id: str, prompt_file: str, model_candidates: List[str] | None = None, auto_launch: bool = True) -> Dict[str, Any]:
-        self.calls.append({"op": "dispatch_task_slot", "conv_id": conv_id, "models": model_candidates})
+    def dispatch_task_slot(
+        self,
+        conv_id: str,
+        prompt_file: str,
+        model_candidates: List[str] | None = None,
+        mount_dir: str = "",
+        auto_launch: bool = True,
+    ) -> Dict[str, Any]:
+        self.calls.append({"op": "dispatch_task_slot", "conv_id": conv_id, "models": model_candidates, "mount_dir": mount_dir})
+        if hasattr(self, "dispatch_handler") and self.dispatch_handler:
+            return self.dispatch_handler(conv_id=conv_id, prompt_file=prompt_file, model_candidates=model_candidates, mount_dir=mount_dir)
         return {"ok": True, "conv_id": conv_id, "last_assistant_text": "OLD"}
 
-    def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
-        self.calls.append({"op": "poll_task_slot", "conv_id": conv_id, "approve": approve_verified_card, "sha": expected_card_sha256})
+    def poll_task_slot(
+        self,
+        conv_id: str,
+        approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
+    ) -> Dict[str, Any]:
+        self.calls.append(
+            {
+                "op": "poll_task_slot",
+                "conv_id": conv_id,
+                "approve": approve_verified_card,
+                "prefer_always_allow": prefer_always_allow,
+                "deny": deny_verified_card,
+                "sha": expected_card_sha256,
+            }
+        )
+        if deny_verified_card:
+            return {"ok": True, "conv_id": conv_id, "denied_card": True, "in_progress": False}
         if self.poll_sequence:
             return self.poll_sequence.pop(0)
         return {"ok": True, "conv_id": conv_id, "in_progress": False, "last_assistant_text": "NEW_READONLY_RESULT"}
@@ -196,23 +224,28 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         Path(ws).mkdir()
         self.bridge.save_task_pool(ws, ["sidebar.conversation.slot1"])
 
-        # 场景 A：写文件确认卡被只读门禁硬拦截
+        # 场景 A：写文件确认卡被只读门禁硬拦截并自动调用 deny_verified_card 清卡防槽位死锁
+        write_sha = compute_card_fingerprint('要运行“write_to_file”吗？', f"{ws}/app.py")
         self.ax.poll_sequence = [
             {
                 "ok": True,
                 "in_progress": False,
                 "confirmation_title": '要运行“write_to_file”吗？',
                 "confirmation_body": f"{ws}/app.py",
-                "confirmation_sha256": compute_card_fingerprint('要运行“write_to_file”吗？', f"{ws}/app.py"),
+                "confirmation_sha256": write_sha,
             }
         ]
         res_block = self.engine.execute_offload(prompt="只读初审", rule_id="R05", workspace_dir=ws)
         self.assertFalse(res_block["ok"])
         self.assertEqual(res_block["status"], "blocked_by_readonly_safety_gate")
+        self.assertTrue(res_block.get("card_denied"))
+        deny_calls = [c for c in self.ax.calls if c["op"] == "poll_task_slot" and c.get("deny")]
+        self.assertEqual(len(deny_calls), 1)
+        self.assertEqual(deny_calls[0]["sha"], write_sha)
         # 租约必须释放
         self.assertEqual(len(self.bridge.load_active_leases()), 0)
 
-        # 场景 B：白名单只读工具确认卡自动核验指纹放行并拿到结果
+        # 场景 B：白名单只读工具确认卡自动核验指纹放行并拿到结果（优先 always_allow）
         read_title = '要运行“view_file”吗？'
         read_body = f"{ws}/README.md"
         read_sha = compute_card_fingerprint(read_title, read_body)
@@ -227,6 +260,7 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         approve_calls = [c for c in self.ax.calls if c["op"] == "poll_task_slot" and c.get("approve")]
         self.assertEqual(len(approve_calls), 1)
         self.assertEqual(approve_calls[0]["sha"], read_sha)
+        self.assertTrue(approve_calls[0]["prefer_always_allow"])
 
     def test_review_mid_dev_prescreen_sets_advisory_only(self) -> None:
         ws = str(self.root / "ws_rev")
@@ -248,11 +282,44 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["fallback_action"], "pause_and_ask_user")
 
+    def test_deep_research_defaults_and_normalizes_phase_to_auto_and_v131_contracts(self) -> None:
+        # 1. 省略 phase 默认透传 "auto" 并写入 prompt_file
+        r_default = self.engine.execute_deep_research(topic="对比主流开源分布式存储系统架构", strategy="native")
+        self.assertTrue(r_default["ok"])
+        self.assertEqual(r_default["phase"], "auto")
+        call_default = self.ax.calls[-1]
+        self.assertEqual(call_default["op"], "run_deep_research")
+        self.assertEqual(call_default["phase"], "auto")
+        self.assertTrue(call_default["prompt_file"])
+        self.assertTrue(call_default["close_window"])
+
+        # 2. 空字符串与未知 phase 统一归一为 "auto"
+        for raw_phase in ("", "   ", "invalid_phase"):
+            r_norm = self.engine.execute_deep_research(
+                topic="对比主流开源向量数据库",
+                strategy="native",
+                phase=raw_phase,
+            )
+            self.assertTrue(r_norm["ok"])
+            self.assertEqual(r_norm["phase"], "auto")
+            call_norm = self.ax.calls[-1]
+            self.assertEqual(call_norm["phase"], "auto")
+            self.assertTrue(call_norm["prompt_file"])
+            self.assertTrue(call_norm["close_window"])
+
+        # 3. 校验 v1.3.1 全局版本与 MIN_SHARED_AX_VERSION 契约
+        repo_root = Path(__file__).resolve().parent.parent
+        pj = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pj["version"], "1.3.1")
+        self.assertEqual(MIN_SHARED_AX_VERSION, (1, 3, 1))
+        swift_src = (repo_root / "src" / "ax_offload_helper.swift").read_text(encoding="utf-8")
+        self.assertIn('let kHelperVersion = "1.3.1"', swift_src)
+
     def test_get_status_reports_ledger_and_bridge_fields(self) -> None:
         self.engine.execute_offload(prompt="润色注释", rule_id="R24")
         st = self.engine.get_status(check_ax=True)
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "1.2.1")
+        self.assertEqual(st["version"], "1.3.1")
         self.assertEqual(st["rules_registered"], 30)
         self.assertEqual(st["chat_session_mode"], "standard")
         self.assertTrue(st["auto_delete_standard_chat"])
@@ -298,11 +365,16 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         Path(ws).mkdir()
         self.bridge.save_task_pool(ws, ["sidebar.conversation.e1"])
 
-        # 1. conv_found=False 早退
+        # 1. conv_found=False 早退并自动驱逐坏槽位
         self.ax.poll_sequence = [{"ok": True, "conv_found": False}]
         r1 = self.engine.execute_offload(prompt="浅层侦察", rule_id="R06", workspace_dir=ws)
         self.assertFalse(r1["ok"])
         self.assertEqual(r1["status"], "slot_not_found")
+        self.assertTrue(r1.get("slot_evicted"))
+        self.assertEqual(self.bridge.load_task_pool(), {})
+
+        # 重新注册槽位继续验证其余分支
+        self.bridge.save_task_pool(ws, ["sidebar.conversation.e2"])
 
         # 2. rate_limited 早退
         self.ax.poll_sequence = [{"ok": True, "conv_found": True, "rate_limited": True}]
@@ -324,6 +396,37 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         r4 = self.engine.execute_offload(prompt="浅层侦察", rule_id="R06", workspace_dir=ws)
         self.assertTrue(r4["ok"])
         self.assertEqual(r4["response"], "REAL_ASSISTANT_SUMMARY")
+
+    def test_readonly_task_slot_passes_mount_dir_strips_thinking_and_evicts_on_code13(self) -> None:
+        ws = str(self.root / "ws_mount")
+        Path(ws).mkdir()
+        self.bridge.save_task_pool(ws, ["sidebar.conversation.m1", "sidebar.conversation.m2"])
+
+        res = self.engine._run_readonly_task_slot(
+            prompt="检查目录",
+            rule_id="R06",
+            workspace_dir=ws,
+            models=["Carbon High", "Carbon 高", "Auto", "Neon Medium", "氦"],
+        )
+        self.assertTrue(res["ok"])
+        disp_call = [c for c in self.ax.calls if c["op"] == "dispatch_task_slot"][-1]
+        self.assertEqual(disp_call["mount_dir"], ws)
+        self.assertEqual(disp_call["models"], ["Carbon", "Neon", "Helium"])
+
+        # disp code=13 且非 in_progress 自动驱逐坏槽位
+        self.ax.dispatch_handler = lambda **_kw: {"ok": False, "code": 13, "error": "目录未关联"}
+        r_bad = self.engine._run_readonly_task_slot(prompt="检查", rule_id="R06", workspace_dir=ws)
+        self.assertFalse(r_bad["ok"])
+        self.assertTrue(r_bad.get("slot_evicted"))
+        norm_ws = str(Path(ws).resolve())
+        self.assertEqual(self.bridge.load_task_pool().get(norm_ws), ["sidebar.conversation.m2"])
+
+        # disp code=13 但 in_progress=True 时仅报错不误驱逐
+        self.ax.dispatch_handler = lambda **_kw: {"ok": False, "code": 13, "in_progress": True, "error": "运行中"}
+        r_busy = self.engine._run_readonly_task_slot(prompt="检查", rule_id="R06", workspace_dir=ws)
+        self.assertFalse(r_busy["ok"])
+        self.assertFalse(r_busy.get("slot_evicted"))
+        self.assertEqual(self.bridge.load_task_pool().get(norm_ws), ["sidebar.conversation.m2"])
 
 
 if __name__ == "__main__":

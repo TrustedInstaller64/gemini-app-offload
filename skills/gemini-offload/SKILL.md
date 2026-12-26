@@ -17,7 +17,7 @@ description: >-
 | 工具名 | 适用场景 | 对应规则 |
 | :--- | :--- | :--- |
 | `offload_route_decide` | 不确定是否应分流、需确认规则号、模型档位或本地保留边界 | `#01~#30` |
-| `offload_deep_research` | 纯公网全景综述（`strategy="native"`，支持 `plan` 核对后 `confirm`）或政策与争议 6 路正反证伪（`strategy="dual_blind"`） | `#01`, `#02`, `#03` |
+| `offload_deep_research` | 纯公网全景综述（`strategy="native"` 默认 `phase="auto"` 一键自动点击「开始研究」并回收完整报告；仅用户要求先审计划时传 `plan` 后 `confirm`）或政策与争议 6 路正反证伪（`strategy="dual_blind"`） | `#01`, `#02`, `#03` |
 | `offload_review` | 编码前方案挑刺、`<=300` 行自包含小 Diff 3 路 `Carbon High` 盲审，或跨文件开发中途只读预筛（合入终审拦截回 AGY `code-reviewer`） | `#04`, `#05` |
 | `offload_math_crosscheck` | CoreAI 与大型数值计算的异构双轨盲拍校验（轨道 A 基准与 Gemini 轨道 B 独立验证，小尺度 `rtol<=1e-6`、最多 2 轮熔断） | `#16` |
 | `offload_execute` | 浅层侦察、报错预诊、单测或样板或正则或 SQL 或跨语言草拟、逆向伪代码 6 路还原、截图 OCR 与 UI 审计、大文档与日志只读精读、Canvas `.tex`/`.html` 提取、`Hydrogen` 润色与降 AI 痕迹 | `#06~#15`, `#17~#30` |
@@ -26,9 +26,9 @@ description: >-
 ## 标准执行流
 
 1. **检查口头覆盖**：如果用户明确指示“本地跑 / 用 AGY 跑”，保留在本地执行；如果用户明确指示“丢给 Gemini 跑”，走分流执行。
-2. **原生 Deep Research 两段式核对（#02）**：
-   - 首调 `offload_deep_research(topic=..., strategy="native", phase="plan")` 获取 Gemini 生成的 `Research Plan` 与 `conv_id`；
-   - AGY 核对研究范围是否偏离目标：无偏差则调用 `phase="confirm"` 启动调研并从 Canvas 回收长报告；存在偏差则传入 `edit_plan_prompt` 修订后再启动。
+2. **原生 Deep Research 默认一键自动开跑（#02）**：
+   - 默认推荐直接调用 `offload_deep_research(topic=..., strategy="native", phase="auto")`（或省略 `phase`），系统在研究计划生成后自动点击「开始研究」并从 Canvas 回收完整长报告；
+   - 仅在用户明确要求先审阅或修改研究计划时，才改用两段式：先调 `phase="plan"` 获取 `Research Plan` 与 `conv_id`，核对无偏差后再调 `phase="confirm"` 开跑（需修订时附带 `edit_plan_prompt`）。
 3. **分级回退与错误处置**：
    - 如果返回 `fallback_action == "allow_agy_local_micro_fallback"`（估算 `< 2,000 tokens`），由 AGY 本地兜底完成；
    - 如果返回 `fallback_action == "pause_and_ask_user"`（`>= 2,000 tokens` 或重型任务），暂停执行并询问用户是等待配额刷新还是改用 Antigravity 配额。

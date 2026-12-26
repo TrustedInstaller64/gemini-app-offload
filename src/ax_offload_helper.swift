@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.2.1"
+let kHelperVersion = "1.3.1"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -45,13 +45,17 @@ struct HelperOutput: Codable {
     var confirmation_body: String?
     var confirmation_sha256: String?
     var confirmation_truncated: Bool?
+    var confirmation_details_expanded: Bool?
     var approved_tool: String?
+    var approved_button_tier: String?
+    var denied_card: Bool?
     var last_assistant_text: String?
     var body_text: String?
     var backup_skipped: Bool?
     var maybe_sent: Bool?
     var session_mode: String?
     var chat_deleted: Bool?
+    var bound_folder: String?
 }
 
 func sha256Hex(_ text: String) -> String {
@@ -136,6 +140,18 @@ func axParent(_ el: AXUIElement) -> AXUIElement? {
 @discardableResult
 func axPress(_ el: AXUIElement) -> AXError {
     return AXUIElementPerformAction(el, kAXPressAction as CFString)
+}
+
+@discardableResult
+func axCancel(_ el: AXUIElement) -> AXError {
+    return AXUIElementPerformAction(el, kAXCancelAction as CFString)
+}
+
+func axActionNames(_ el: AXUIElement) -> [String] {
+    var names: CFArray?
+    let err = AXUIElementCopyActionNames(el, &names)
+    guard err == .success, let arr = names as? [String] else { return [] }
+    return arr
 }
 
 func axFind(_ root: AXUIElement, maxDepth: Int = 18, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
@@ -295,13 +311,29 @@ func ensureGeminiRunning(autoLaunch: Bool, timeoutSec: Double = 12.0) -> (app: N
 }
 
 func getStandardWindows(_ axApp: AXUIElement) -> [AXUIElement] {
-    guard let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-    // 严格仅返回标准应用窗口 AXStandardWindow，绝不将 Mini Chat (AXDialog) 混入导致误关标准窗或无侧边栏
-    return wins.filter { w in
+    // 严格仅返回标准应用窗口 AXStandardWindow，绝不将 Mini Chat (AXDialog) 混入导致误关标准窗或无侧边栏；
+    // 合并 kAXMainWindowAttribute 与 kAXFocusedWindowAttribute（CFEqual 去重）支持跨 Space 窗口发现
+    var result: [AXUIElement] = []
+    func appendIfStandard(_ w: AXUIElement) {
         let role = axString(w, kAXRoleAttribute)
         let sub = axString(w, kAXSubroleAttribute)
-        return role == "AXWindow" && sub == "AXStandardWindow"
+        guard role == "AXWindow" && sub == "AXStandardWindow" else { return }
+        if !result.contains(where: { CFEqual($0, w) }) {
+            result.append(w)
+        }
     }
+    if let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] {
+        for w in wins {
+            appendIfStandard(w)
+        }
+    }
+    if let mw = asAXUIElement(axAttr(axApp, kAXMainWindowAttribute)) {
+        appendIfStandard(mw)
+    }
+    if let fw = asAXUIElement(axAttr(axApp, kAXFocusedWindowAttribute)) {
+        appendIfStandard(fw)
+    }
+    return result
 }
 
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
@@ -485,6 +517,285 @@ func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Boo
     return isTemporaryChatComposer(win)
 }
 
+/// 判定窗口当前是否真正处于任务模式（且非临时对话）。
+func isTaskModeComposer(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    if isTemporaryChatComposer(win) {
+        return false
+    }
+    if let assignBtn = axFind(win, maxDepth: 16, pred: {
+        axString($0, "AXIdentifier") == "chat-input-mode-assign" && axString($0, kAXRoleAttribute) == "AXButton"
+    }) {
+        if axBool(assignBtn, "AXSelected") == true {
+            return true
+        }
+        let help = axString(assignBtn, kAXHelpAttribute)
+        if help.contains("切换到对话") || help.lowercased().contains("switch to chat") {
+            return true
+        }
+    }
+    if let composer = findComposerTextArea(win) {
+        let desc = axString(composer, kAXDescriptionAttribute)
+        if desc.contains("分配任务") || desc.localizedCaseInsensitiveContains("Assign") {
+            return true
+        }
+    }
+    let hasSwitchToChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil
+    let switchToTaskItem = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"])
+    let hasEnabledSwitchToTask = switchToTaskItem.map { axBool($0, kAXEnabledAttribute) ?? true } ?? false
+    if hasSwitchToChat && !hasEnabledSwitchToTask {
+        return true
+    }
+    return false
+}
+
+/// 强制确保窗口切入任务模式并通过 UI 指纹核验。
+@discardableResult
+func ensureTaskModeActive(_ axApp: AXUIElement, _ win: AXUIElement, timeoutSec: Double = 3.0) -> Bool {
+    if isTaskModeComposer(axApp, win) {
+        return true
+    }
+    if let assignBtn = axFind(win, maxDepth: 16, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+        _ = axPress(assignBtn)
+        if waitUntil(timeoutSec: timeoutSec, intervalMs: 80, cond: { isTaskModeComposer(axApp, win) }) {
+            return true
+        }
+    }
+    setAppMainWindowQuietly(win)
+    if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
+        _ = axPress(swTask)
+        if waitUntil(timeoutSec: timeoutSec, intervalMs: 80, cond: { isTaskModeComposer(axApp, win) }) {
+            return true
+        }
+    }
+    return isTaskModeComposer(axApp, win)
+}
+
+/// 规范化本地路径（展开 ~、解析符号链接、去除末尾 /，保留根目录 "/"）。
+func canonicalizePath(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    var resolved = (expanded as NSString).resolvingSymlinksInPath
+    while resolved.count > 1 && resolved.hasSuffix("/") {
+        resolved.removeLast()
+    }
+    return resolved
+}
+
+func findTaskFolderButton(_ win: AXUIElement) -> AXUIElement? {
+    let content = findContentContainer(win)
+    // 1. 优先精确匹配未绑定时的文件夹按钮（desc/help/title == "文件夹" / "Folder" / "Folders"）
+    if let explicit = axFind(content, maxDepth: 20, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let vals = [
+            axString(el, kAXDescriptionAttribute),
+            axString(el, kAXHelpAttribute),
+            axString(el, kAXTitleAttribute),
+        ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return vals.contains("文件夹") || vals.contains("folder") || vals.contains("folders")
+    }) {
+        return explicit
+    }
+
+    // 2. 历史槽位已绑定过目录时，定位输入栏中位于 附加/Attach 与 共享屏幕/tab_stop_model_selector 之间的按钮
+    var searchRoot: AXUIElement = content
+    if let composer = findComposerTextArea(win) {
+        var cur: AXUIElement? = axParent(composer)
+        for _ in 0..<6 {
+            guard let node = cur else { break }
+            let hasModelOrSend = axFind(node, maxDepth: 8, pred: { el in
+                let ident = axString(el, "AXIdentifier")
+                return ident == "tab_stop_model_selector" || ident == "send_button" || ident == "stop_button"
+            }) != nil
+            if hasModelOrSend {
+                searchRoot = node
+                break
+            }
+            cur = axParent(node)
+        }
+    }
+
+    var buttons: [AXUIElement] = []
+    axFindAll(searchRoot, maxDepth: 12, pred: { axString($0, kAXRoleAttribute) == "AXButton" }, out: &buttons)
+
+    let excludedIds: Set<String> = [
+        "tab_stop_model_selector",
+        "mic_button",
+        "stc_button",
+        "send_button",
+        "stop_button",
+    ]
+
+    func isAttachBtn(_ el: AXUIElement) -> Bool {
+        let d = axString(el, kAXDescriptionAttribute).lowercased()
+        let h = axString(el, kAXHelpAttribute).lowercased()
+        let t = axString(el, kAXTitleAttribute).lowercased()
+        return d.contains("附加") || h.contains("附加") || t.contains("附加") ||
+            d.contains("attach") || h.contains("attach") || t.contains("attach")
+    }
+
+    func isRightAnchorBtn(_ el: AXUIElement) -> Bool {
+        let ident = axString(el, "AXIdentifier")
+        if ident == "tab_stop_model_selector" { return true }
+        let d = axString(el, kAXDescriptionAttribute).lowercased()
+        let h = axString(el, kAXHelpAttribute).lowercased()
+        let t = axString(el, kAXTitleAttribute).lowercased()
+        return d.contains("共享屏幕") || h.contains("共享屏幕") || t.contains("共享屏幕") ||
+            d.contains("share screen") || h.contains("share screen") || t.contains("share screen")
+    }
+
+    func isExcludedBtn(_ el: AXUIElement) -> Bool {
+        let ident = axString(el, "AXIdentifier")
+        if excludedIds.contains(ident) ||
+            ident.hasPrefix("chat-input-mode-") ||
+            ident.hasPrefix("zero_state_") ||
+            ident.hasPrefix("sidebar.") ||
+            ident.lowercased().contains("tempchat") {
+            return true
+        }
+        if isAttachBtn(el) || isRightAnchorBtn(el) {
+            return true
+        }
+        let combined = [
+            axString(el, kAXDescriptionAttribute),
+            axString(el, kAXHelpAttribute),
+            axString(el, kAXTitleAttribute),
+        ].joined(separator: " ").lowercased()
+        let noiseKeywords = [
+            "选择模型", "choose model", "select model",
+            "发送", "send", "停止", "stop",
+            "新对话", "new chat", "临时对话", "temporary chat",
+            "麦克风", "microphone", "语音", "voice",
+            "工具", "tools", "deep research", "canvas",
+            "复制", "copy", "编辑", "edit", "重做", "retry", "返回", "back",
+        ]
+        for kw in noiseKeywords {
+            if combined.contains(kw) { return true }
+        }
+        return false
+    }
+
+    let attachIdx = buttons.firstIndex(where: isAttachBtn)
+    let rightIdx = buttons.firstIndex(where: isRightAnchorBtn)
+    if let aIdx = attachIdx, let rIdx = rightIdx, aIdx < rIdx {
+        for idx in (aIdx + 1)..<rIdx {
+            if !isExcludedBtn(buttons[idx]) {
+                return buttons[idx]
+            }
+        }
+    }
+    return buttons.first(where: { btn in
+        guard !isExcludedBtn(btn) else { return false }
+        let label = [
+            axString(btn, kAXTitleAttribute),
+            axString(btn, kAXDescriptionAttribute),
+            axString(btn, kAXHelpAttribute),
+        ].joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        return !label.isEmpty
+    })
+}
+
+func findTaskFolderMenu(_ win: AXUIElement) -> AXUIElement? {
+    var menus: [AXUIElement] = []
+    axFindAll(win, maxDepth: 16, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+    if let exact = menus.first(where: { menu in
+        axFind(menu, maxDepth: 6, pred: { el in
+            let desc = axString(el, kAXDescriptionAttribute).lowercased()
+            let title = axString(el, kAXTitleAttribute)
+            let ident = axString(el, "AXIdentifier")
+            return desc.contains("搜索文件夹") || desc.contains("search folders") ||
+                ident == "performAction" || title.contains("添加新文件夹") || title.lowercased().contains("add new folder")
+        }) != nil
+    }) {
+        return exact
+    }
+    return menus.first
+}
+
+func extractFolderMenuItemPath(_ item: AXUIElement) -> String {
+    for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+        let s = axString(item, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("/") || s.hasPrefix("~") {
+            return s
+        }
+    }
+    var texts: [AXUIElement] = []
+    axFindAll(item, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXStaticText" }, out: &texts)
+    for t in texts {
+        for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            let s = axString(t, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("/") || s.hasPrefix("~") {
+                return s
+            }
+        }
+    }
+    return ""
+}
+
+/// 在任务模式输入栏通过真实 AXMenu 绑定目标目录（优先精确匹配，其次最深已关联祖先目录；未关联时收起菜单并报错，绝不点击添加新文件夹）。
+func bindTaskFolderInComposer(_ win: AXUIElement, mountDir: String) -> (ok: Bool, boundPath: String?, error: String?) {
+    let targetReal = canonicalizePath(mountDir)
+    guard !targetReal.isEmpty else {
+        return (false, nil, "任务模式目标目录为空")
+    }
+    guard let folderBtn = findTaskFolderButton(win) else {
+        return (false, nil, "未在任务模式输入栏找到文件夹绑定按钮（无法绑定目录 \(targetReal)）")
+    }
+
+    _ = axPress(folderBtn)
+    var menuEl: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
+        if let m = findTaskFolderMenu(win) {
+            menuEl = m
+            return true
+        }
+        return false
+    }
+    guard let menu = menuEl else {
+        return (false, nil, "点击任务模式文件夹按钮后未检测到关联目录弹窗菜单（目标目录 \(targetReal)）")
+    }
+
+    var menuItems: [AXUIElement] = []
+    axFindAll(menu, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &menuItems)
+
+    var candidates: [(el: AXUIElement, real: String)] = []
+    for item in menuItems {
+        let ident = axString(item, "AXIdentifier")
+        let title = axString(item, kAXTitleAttribute)
+        if ident == "performAction" || title.contains("添加新文件夹") || title.lowercased().contains("add new folder") {
+            continue
+        }
+        let rawPath = extractFolderMenuItemPath(item)
+        if rawPath.isEmpty { continue }
+        let itemReal = canonicalizePath(rawPath)
+        if itemReal.isEmpty || itemReal == "/" { continue }
+        if itemReal == targetReal || targetReal.hasPrefix(itemReal + "/") {
+            candidates.append((item, itemReal))
+        }
+    }
+
+    candidates.sort { $0.real.count > $1.real.count }
+    guard let best = candidates.first else {
+        _ = axCancel(menu)
+        _ = waitUntil(timeoutSec: 1.0, intervalMs: 50) { findTaskFolderMenu(win) == nil }
+        return (
+            false,
+            nil,
+            "目标目录 \(targetReal) 未在 Gemini.app 任务模式中关联，请先在 Gemini.app 设置 → 任务 → 关联的文件夹中添加该目录或其父目录"
+        )
+    }
+
+    _ = axPress(best.el)
+    if !waitUntil(timeoutSec: 1.5, intervalMs: 60, cond: { findTaskFolderMenu(win) == nil }) {
+        if let residual = findTaskFolderMenu(win) {
+            _ = axCancel(residual)
+            _ = waitUntil(timeoutSec: 0.8, intervalMs: 50) { findTaskFolderMenu(win) == nil }
+        }
+    }
+    usleep(150_000)
+    return (true, best.real, nil)
+}
+
 // MARK: - Composer, Mode, Model & Tool Selectors
 
 func findComposerTextArea(_ win: AXUIElement) -> AXUIElement? {
@@ -511,7 +822,7 @@ func findSendButton(_ win: AXUIElement) -> AXUIElement? {
 }
 
 func findStopButton(_ win: AXUIElement) -> AXUIElement? {
-    return axFind(win, maxDepth: 18) { axString($0, "AXIdentifier") == "stop_button" }
+    return axFind(win, maxDepth: 24) { axString($0, "AXIdentifier") == "stop_button" }
 }
 
 func findModelSelectorButton(_ win: AXUIElement) -> AXUIElement? {
@@ -561,7 +872,26 @@ func selectModelFromCandidates(
     if candidates.isEmpty {
         return (true, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
     }
-    if let primary = candidates.first, modelMatchesTarget(startModel, target: primary, isTaskMode: isTaskMode) {
+    let effectiveCandidates: [String]
+    if isTaskMode {
+        var seenFamilies: Set<String> = []
+        var deduped: [String] = []
+        for raw in candidates {
+            let fam = parseModelSpec(raw).family
+            if fam.isEmpty || fam == "auto" || seenFamilies.contains(fam) {
+                continue
+            }
+            seenFamilies.insert(fam)
+            deduped.append(fam)
+        }
+        if deduped.isEmpty {
+            return (false, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
+        }
+        effectiveCandidates = deduped
+    } else {
+        effectiveCandidates = candidates
+    }
+    if let primary = effectiveCandidates.first, modelMatchesTarget(startModel, target: primary, isTaskMode: isTaskMode) {
         return (true, startModel, false, startModel, [startModel])
     }
     guard let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) else {
@@ -573,7 +903,7 @@ func selectModelFromCandidates(
     var cur = startModel
     var failedSpecs: [ModelSpec] = []
 
-    for cand in candidates {
+    for cand in effectiveCandidates {
         let candSpec = parseModelSpec(cand)
         if failedSpecs.contains(candSpec) {
             continue
@@ -651,6 +981,55 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
     let panes = findSplitPanes(win)
     if panes.count >= 2, let last = panes.last { return last }
     return panes.first ?? win
+}
+
+func collectNonSidebarPanes(_ win: AXUIElement) -> [AXUIElement] {
+    let panes = findSplitPanes(win)
+    guard !panes.isEmpty else { return [win] }
+    if panes.count == 1 { return panes }
+    let nonSidebar = panes.filter { pane in
+        let isSidebar = axFind(pane, maxDepth: 8, pred: { el in
+            let id = axString(el, "AXIdentifier")
+            let role = axString(el, kAXRoleAttribute)
+            return id.hasPrefix("sidebar.conversation.") || id.hasPrefix("sidebar.") || role == "AXOutline"
+        }) != nil
+        return !isSidebar
+    }
+    if !nonSidebar.isEmpty { return nonSidebar }
+    return Array(panes.dropFirst())
+}
+
+func collectNonSidebarContentTexts(_ win: AXUIElement, maxDepth: Int = 28) -> [String] {
+    var allTexts: [String] = []
+    for pane in collectNonSidebarPanes(win) {
+        var paneTexts: [String] = []
+        collectContentTexts(pane, maxDepth: maxDepth, out: &paneTexts)
+        for raw in paneTexts {
+            let cleaned = raw
+                .replacingOccurrences(of: "\u{FFFC}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                allTexts.append(cleaned)
+            }
+        }
+    }
+    return allTexts
+}
+
+func hasCanvasEntryChip(_ win: AXUIElement) -> Bool {
+    var roots = collectNonSidebarPanes(win)
+    if !roots.contains(where: { CFEqual($0, win) }) {
+        roots.append(win)
+    }
+    for root in roots {
+        if axFind(root, maxDepth: 28, pred: { el in
+            let id = axString(el, "AXIdentifier")
+            return id == "canvas-entry-chip" || id == "canvas-open-button" || id == "canvas-panel-title" || id == "canvas-close-button"
+        }) != nil {
+            return true
+        }
+    }
+    return false
 }
 
 func isUiChromeNoise(_ raw: String, winTitle: String = "") -> Bool {
@@ -788,9 +1167,10 @@ func detectRateLimitOrQuotaFromNodes(_ nodes: [String]) -> (rateLimited: Bool, q
 
 /// 检测 Gemini.app 内容区是否弹出服务端回合错误卡片 (id="chat.failedTurnErrorView")，并可按需点击“返回”清理死锁卡片。
 func inspectFailedTurnError(_ win: AXUIElement, dismissIfPresent: Bool = false) -> (present: Bool, message: String?, dismissed: Bool) {
-    let root = findContentContainer(win)
     var errNodes: [AXUIElement] = []
-    axFindAll(root, maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &errNodes)
+    for pane in collectNonSidebarPanes(win) {
+        axFindAll(pane, maxDepth: 28, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &errNodes)
+    }
     guard !errNodes.isEmpty else {
         return (false, nil, false)
     }
@@ -829,7 +1209,9 @@ func inspectFailedTurnError(_ win: AXUIElement, dismissIfPresent: Bool = false) 
         _ = axPress(btn)
         dismissed = waitUntil(timeoutSec: 2.0, intervalMs: 80) {
             var left: [AXUIElement] = []
-            axFindAll(findContentContainer(win), maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &left)
+            for pane in collectNonSidebarPanes(win) {
+                axFindAll(pane, maxDepth: 28, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &left)
+            }
             return left.isEmpty
         }
     }
@@ -963,53 +1345,288 @@ func activateDeepResearchTool(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool 
     return isDeepResearchToolActive(win)
 }
 
-func findStartResearchButton(_ win: AXUIElement) -> AXUIElement? {
-    return axFind(win, maxDepth: 20) { el in
-        guard axString(el, kAXRoleAttribute) == "AXButton",
-              axBool(el, kAXEnabledAttribute) == true else { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_开始研究" || id == "tab_stop_Start research" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        return t == "开始研究" || t.lowercased() == "start research" || d == "开始研究" || d.lowercased() == "start research"
+private func isPermanentResearchChromeIdentifier(_ rawId: String) -> Bool {
+    let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if id.isEmpty { return false }
+    let low = id.lowercased()
+    if low.hasPrefix("sidebar.") || low == "sidebar_toggle" { return true }
+    if low == "send_button" || low == "stop_button" || low == "mic_button" { return true }
+    if low == "thinkingbubbleheader" || low.contains("thinkingbubble") { return true }
+    if low == "copy-button" || low.hasPrefix("thumb-") || low.hasPrefix("chat-input-mode-") { return true }
+    if low == "canvas-close-button" || low == "new_chat" || low == "new-chat" { return true }
+    return false
+}
+
+private func axFindInResearchContent(_ root: AXUIElement, maxDepth: Int, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    if depth > maxDepth { return nil }
+    let role = axString(root, kAXRoleAttribute)
+    if role == "AXOutline" || role == "AXTextArea" { return nil }
+    let ident = axString(root, "AXIdentifier")
+    if ident.hasPrefix("sidebar.") { return nil }
+    if pred(root) { return root }
+    for c in axChildren(root) {
+        if let found = axFindInResearchContent(c, maxDepth: maxDepth, depth: depth + 1, pred: pred) {
+            return found
+        }
     }
+    return nil
+}
+
+private func collectResearchControlLabels(_ el: AXUIElement) -> [String] {
+    var labels: [String] = []
+    func add(_ raw: String) {
+        let cleaned = raw
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty && !labels.contains(cleaned) {
+            labels.append(cleaned)
+        }
+    }
+    add(axString(el, kAXTitleAttribute))
+    add(axString(el, kAXDescriptionAttribute))
+    add(axString(el, kAXValueAttribute))
+    add(axString(el, kAXHelpAttribute))
+    var staticTexts: [AXUIElement] = []
+    axFindAll(el, maxDepth: 4, pred: { node in
+        !CFEqual(node, el) && axString(node, kAXRoleAttribute) == "AXStaticText"
+    }, out: &staticTexts)
+    for st in staticTexts {
+        add(axString(st, kAXValueAttribute))
+        add(axString(st, kAXTitleAttribute))
+        add(axString(st, kAXDescriptionAttribute))
+    }
+    return labels
+}
+
+private func findDeepResearchActionButton(
+    _ win: AXUIElement,
+    idExact: Set<String>,
+    idSubstrings: [String],
+    labelTokens: [String]
+) -> AXUIElement? {
+    let escapeTokens = ["without", "不使用", "try again", "重试", "取消", "cancel", "移除", "remove"]
+    var roots = collectNonSidebarPanes(win)
+    if !roots.contains(where: { CFEqual($0, win) }) {
+        roots.append(win)
+    }
+
+    func matchesControl(_ el: AXUIElement, allowGroup: Bool) -> Bool {
+        guard axBool(el, kAXEnabledAttribute) != false else { return false }
+        let id = axString(el, "AXIdentifier").trimmingCharacters(in: .whitespacesAndNewlines)
+        if isPermanentResearchChromeIdentifier(id) { return false }
+
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXButton" || role == "AXLink" {
+            if allowGroup { return false }
+        } else if allowGroup && role == "AXGroup" {
+            guard axActionNames(el).contains(kAXPressAction) else { return false }
+            let hasChildButton = axFind(el, maxDepth: 4, pred: { child in
+                !CFEqual(child, el) && axString(child, kAXRoleAttribute) == "AXButton"
+            }) != nil
+            if hasChildButton { return false }
+        } else {
+            return false
+        }
+
+        let labels = collectResearchControlLabels(el)
+        let idLow = id.lowercased()
+        let combinedLow = (labels + [id]).joined(separator: " ").lowercased()
+        if escapeTokens.contains(where: { combinedLow.contains($0) }) { return false }
+
+        if idExact.contains(idLow) || idSubstrings.contains(where: { idLow.contains($0) }) {
+            return true
+        }
+        guard !labels.isEmpty else { return false }
+        let joined = labels.joined(separator: " ")
+        guard joined.count <= 80 else { return false }
+        for lbl in labels where lbl.count <= 40 {
+            let low = lbl.lowercased()
+            if labelTokens.contains(where: { low == $0 || low.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    for root in roots {
+        if let btn = axFindInResearchContent(root, maxDepth: 34, pred: { matchesControl($0, allowGroup: false) }) {
+            return btn
+        }
+        if let grp = axFindInResearchContent(root, maxDepth: 34, pred: { matchesControl($0, allowGroup: true) }) {
+            return grp
+        }
+    }
+    return nil
+}
+
+func findStartResearchButton(_ win: AXUIElement) -> AXUIElement? {
+    return findDeepResearchActionButton(
+        win,
+        idExact: ["tab_stop_开始研究", "tab_stop_start research"],
+        idSubstrings: ["start_research", "start-research"],
+        labelTokens: ["开始研究", "启动研究", "立即开始研究", "start research", "begin research", "start deep research"]
+    )
 }
 
 func findEditPlanButton(_ win: AXUIElement) -> AXUIElement? {
-    return axFind(win, maxDepth: 20) { el in
-        guard axString(el, kAXRoleAttribute) == "AXButton",
-              axBool(el, kAXEnabledAttribute) == true else { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_修改计划" || id == "tab_stop_Edit plan" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        return t == "修改计划" || t.lowercased() == "edit plan" || d == "修改计划" || d.lowercased() == "edit plan"
-    }
+    return findDeepResearchActionButton(
+        win,
+        idExact: ["tab_stop_修改计划", "tab_stop_edit plan"],
+        idSubstrings: ["edit_plan", "edit-plan"],
+        labelTokens: ["修改计划", "编辑计划", "调整计划", "edit plan", "modify plan", "revise plan"]
+    )
 }
 
 func isDeepResearchStillRunning(_ win: AXUIElement) -> Bool {
     if findStopButton(win) != nil { return true }
-    var texts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 16, out: &texts)
-    let tail = texts.suffix(6).joined(separator: " ").lowercased()
-    return tail.contains("正在研究") || tail.contains("researching") || tail.contains("正在加载研究计划") || tail.contains("loading research plan")
+    // 若确认卡片的「开始研究」按钮仍可见且无 stop_button，说明处于待确认态而非研究中，避免计划正文含“预计需要/个网站”误判运行中
+    if findStartResearchButton(win) != nil { return false }
+    let texts = collectNonSidebarContentTexts(win, maxDepth: 28)
+    let shortTail = texts
+        .suffix(10)
+        .filter { $0.count <= 160 }
+        .joined(separator: " ")
+        .lowercased()
+    if shortTail.contains("正在研究网站") ||
+        shortTail.contains("正在研究") ||
+        shortTail.contains("预计需要") ||
+        shortTail.contains("正在加载研究计划") ||
+        shortTail.contains("正在生成研究计划") ||
+        shortTail.contains("researching") ||
+        shortTail.contains("estimating time") ||
+        shortTail.contains("loading research plan") ||
+        shortTail.contains("generating research plan") {
+        return true
+    }
+    if !hasCanvasEntryChip(win) && shortTail.contains("个网站") {
+        return true
+    }
+    return false
+}
+
+func extractDeepResearchPlanText(_ win: AXUIElement) -> String {
+    let winTitle = axString(win, kAXTitleAttribute)
+    let isolatedChipNoise: Set<String> = [
+        "研究",
+        "research",
+        "deep research",
+        "深度研究",
+    ]
+    let rawNodes = collectNonSidebarContentTexts(win, maxDepth: 32)
+    let filtered = rawNodes.filter { raw in
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return false }
+        if isUiChromeNoise(t, winTitle: winTitle) { return false }
+        if isolatedChipNoise.contains(t.lowercased()) { return false }
+        return true
+    }
+    return filtered.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func isStartResearchTriggered(_ win: AXUIElement) -> Bool {
+    if inspectFailedTurnError(win, dismissIfPresent: false).present { return false }
+    if findStopButton(win) != nil { return true }
+    if hasCanvasEntryChip(win) { return true }
+    if isDeepResearchStillRunning(win) { return true }
+    if findStartResearchButton(win) == nil { return true }
+    return false
+}
+
+/// 三级闭环校验触发 Deep Research「开始研究」：
+/// Step 1: setAppMainWindowQuietly + axPress 等待 3.0s 校验生效；
+/// Step 2: 重抓按钮句柄设焦点再 axPress / 子元素 axPress 等待 3.5s；
+/// Step 3: 官方 confirmButtonQuery 协议级保底发送 "开始研究" 等待 5.0s。
+func triggerStartResearchWithVerification(_ win: AXUIElement, initialButton: AXUIElement) -> (started: Bool, method: String, error: String?) {
+    // Step 1: 主句柄无焦点静默按压 + 3.0s 生效校验
+    setAppMainWindowQuietly(win)
+    _ = axPress(initialButton)
+    _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
+        isStartResearchTriggered(win) || inspectFailedTurnError(win, dismissIfPresent: false).present
+    }
+    if isStartResearchTriggered(win) {
+        return (true, "ax_press_primary", nil)
+    }
+    if inspectFailedTurnError(win, dismissIfPresent: false).present {
+        return (false, "failed_turn_error", nil)
+    }
+
+    // Step 2: 重抓按钮句柄设焦点再 axPress / 子元素 axPress + 3.5s 生效校验
+    if let freshBtn = findStartResearchButton(win) {
+        setAppMainWindowQuietly(win)
+        _ = AXUIElementSetAttributeValue(freshBtn, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(120_000)
+        _ = axPress(freshBtn)
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 120) {
+            isStartResearchTriggered(win) || inspectFailedTurnError(win, dismissIfPresent: false).present
+        }
+        if isStartResearchTriggered(win) {
+            return (true, "ax_press_refetched_focused", nil)
+        }
+        if inspectFailedTurnError(win, dismissIfPresent: false).present {
+            return (false, "failed_turn_error", nil)
+        }
+
+        var childPressables: [AXUIElement] = []
+        axFindAll(freshBtn, maxDepth: 3, pred: { child in
+            guard !CFEqual(child, freshBtn) else { return false }
+            let r = axString(child, kAXRoleAttribute)
+            return r == "AXButton" || r == "AXLink" || axActionNames(child).contains(kAXPressAction)
+        }, out: &childPressables)
+        for child in childPressables.prefix(3) {
+            _ = axPress(child)
+            usleep(150_000)
+            if isStartResearchTriggered(win) {
+                return (true, "ax_press_child_fallback", nil)
+            }
+        }
+        _ = waitUntil(timeoutSec: 2.0, intervalMs: 120) {
+            isStartResearchTriggered(win) || inspectFailedTurnError(win, dismissIfPresent: false).present
+        }
+        if isStartResearchTriggered(win) {
+            return (true, "ax_press_refetched_focused", nil)
+        }
+        if inspectFailedTurnError(win, dismissIfPresent: false).present {
+            return (false, "failed_turn_error", nil)
+        }
+    } else if isStartResearchTriggered(win) {
+        return (true, "ax_press_primary_delayed", nil)
+    }
+
+    // Step 3: 官方 confirmButtonQuery 协议保底发送 "开始研究" + 5.0s 生效校验
+    let fallbackSend = writeAndSendPrompt(win, prompt: "开始研究")
+    if fallbackSend.ok {
+        _ = waitUntil(timeoutSec: 5.0, intervalMs: 150) {
+            isStartResearchTriggered(win) || inspectFailedTurnError(win, dismissIfPresent: false).present
+        }
+    }
+    if isStartResearchTriggered(win) {
+        return (true, "confirm_query_fallback", nil)
+    }
+    if inspectFailedTurnError(win, dismissIfPresent: false).present {
+        return (false, "failed_turn_error", nil)
+    }
+    return (
+        false,
+        "failed",
+        "已尝试三级闭环触发 Deep Research「开始研究」（axPress -> 设焦点重抓/子元素 axPress -> confirmButtonQuery 发送「开始研究」），但未检测到研究启动"
+    )
 }
 
 func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: String?, mode: String?) {
     // 1. 若右侧 Canvas 尚未打开，点击 canvas-entry-chip 或 canvas-open-button 展开
-    let hasCanvasPanel = axFind(win, maxDepth: 16, pred: { el in
+    let hasCanvasPanel = axFind(win, maxDepth: 24, pred: { el in
         let id = axString(el, "AXIdentifier")
         return id == "canvas-panel-title" || id == "canvas-close-button"
     }) != nil
 
     if !hasCanvasPanel {
-        if let entry = axFind(win, maxDepth: 20, pred: { el in
+        if let entry = axFind(win, maxDepth: 28, pred: { el in
             let id = axString(el, "AXIdentifier")
             return id == "canvas-entry-chip" || id == "canvas-open-button"
         }) {
             _ = axPress(entry)
             _ = waitUntil(timeoutSec: 4.0, intervalMs: 120) {
-                axFind(win, maxDepth: 16, pred: { el in
+                axFind(win, maxDepth: 24, pred: { el in
                     let id = axString(el, "AXIdentifier")
                     return id == "canvas-panel-title" || id == "canvas-close-button"
                 }) != nil
@@ -1054,12 +1671,12 @@ func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: Str
 
     // 3. 回退：定位包含 canvas-panel-title 或 canvas-close-button 的右侧面板读取全部静态文本
     if extracted == nil {
-        if let closeBtn = axFind(win, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "canvas-close-button" }) {
+        if let closeBtn = axFind(win, maxDepth: 24, pred: { axString($0, "AXIdentifier") == "canvas-close-button" }) {
             var panel = axParent(closeBtn)
             for _ in 0..<4 {
                 guard let cur = panel, !CFEqual(cur, win) else { break }
                 var texts: [String] = []
-                collectContentTexts(cur, maxDepth: 20, out: &texts)
+                collectContentTexts(cur, maxDepth: 28, out: &texts)
                 let joined = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if joined.count >= 40 {
                     extracted = joined
@@ -1071,7 +1688,7 @@ func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: Str
     }
 
     // 4. 提取完成后点击 canvas-close-button 收起面板保持界面整洁
-    if let closeBtn = axFind(win, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "canvas-close-button" }) {
+    if let closeBtn = axFind(win, maxDepth: 24, pred: { axString($0, "AXIdentifier") == "canvas-close-button" }) {
         _ = axPress(closeBtn)
         usleep(180_000)
     }
@@ -1079,7 +1696,7 @@ func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: Str
     return (extracted, extracted == nil ? nil : actualMode)
 }
 
-// MARK: - Confirmation Card Extraction & Verified Single-Click Approval
+// MARK: - Confirmation Card Extraction, Detail Auto-Expand & Verified Approve/Deny
 
 func matchToolConfirmationTitle(_ text: String) -> String? {
     let patterns = [
@@ -1097,91 +1714,343 @@ func matchToolConfirmationTitle(_ text: String) -> String? {
     return nil
 }
 
-func isAllowButton(_ el: AXUIElement) -> Bool {
+func matchConfirmationCardCategory(_ text: String) -> (category: String, toolName: String?)? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.count <= 220 else { return nil }
+    if let tool = matchToolConfirmationTitle(trimmed) {
+        return ("tool", tool)
+    }
+    let low = trimmed.lowercased()
+
+    // 7. 外发消息确认（Apple 信息 / Mail）
+    if (trimmed.contains("信息") && trimmed.contains("发送此消息")) ||
+        trimmed.contains("使用 Apple 的") && trimmed.contains("发送") ||
+        low.contains("send message via messages") ||
+        low.contains("send this message") ||
+        trimmed.contains("发送邮件") ||
+        low.contains("send this email") {
+        return ("outbound_message", nil)
+    }
+
+    // 8a. 支付结账
+    if low.contains("google pay") || low.contains("google wallet") ||
+        low.contains("check out") || trimmed.contains("结账") || trimmed.contains("购买授权") {
+        return ("payment_checkout", nil)
+    }
+
+    // 8b. 账号身份 2FA 验证
+    if trimmed.contains("验证你的身份") || low.contains("verify it's you") || low.contains("verify it’s you") ||
+        trimmed.contains("共享密码") {
+        return ("auth_2fa", nil)
+    }
+
+    // 8c. 用户 UI 删除/移除/重置管理确认框
+    if trimmed.contains("要删除此对话吗") || low.contains("delete this conversation") ||
+        trimmed.contains("移除关联文件夹") || low.contains("remove associated folder") || low.contains("remove folder") ||
+        trimmed.contains("重置 MCP") || low.contains("reset mcp") ||
+        trimmed.contains("停止任务") || low.contains("stop task") {
+        return ("user_ui_dialog", nil)
+    }
+
+    // 4. 精确备份降级
+    if trimmed.contains("无法完成备份") || trimmed.contains("备份上限") || low.contains("continue without a backup") {
+        return ("backup_fallback", nil)
+    }
+
+    // 2. 文件夹访问与控制授权
+    if (trimmed.contains("允许") && trimmed.contains("访问") && (trimmed.contains("文件") || trimmed.contains("文件夹"))) ||
+        low.contains("allow gemini to access files") ||
+        low.contains("allow access to") ||
+        trimmed.hasPrefix("查看和控制") ||
+        low.hasPrefix("view and control") {
+        return ("folder_access", nil)
+    }
+
+    // 3a. 网络 / 浏览器 / Canvas 代码预览
+    if (trimmed.contains("允许") && (trimmed.contains("访问网络") || trimmed.contains("访问网站") || trimmed.contains("浏览器"))) ||
+        low.contains("access the network") || low.contains("network access") ||
+        trimmed.contains("Canvas 代码预览") || low.contains("canvas code preview") ||
+        low.contains("canvas preview") || low.contains("run canvas") {
+        return ("network_canvas", nil)
+    }
+
+    // 3b. MCP / Computer Use 确认
+    if low.contains("computer use") || trimmed.contains("控制你的电脑") || low.contains("control your computer") ||
+        ((trimmed.contains("MCP") || low.contains("mcp")) && (trimmed.contains("启动") || trimmed.contains("连接") || trimmed.contains("允许") || low.contains("start") || low.contains("connect") || low.contains("allow"))) {
+        return ("mcp_computer_use", nil)
+    }
+
+    return nil
+}
+
+func isAlwaysAllowButton(_ el: AXUIElement) -> Bool {
     guard axString(el, kAXRoleAttribute) == "AXButton",
           axBool(el, kAXEnabledAttribute) == true else { return false }
     let id = axString(el, "AXIdentifier")
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" { return true }
-    let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-    let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-    return t == "允许" || t == "Allow" || d == "允许" || d == "Allow"
+    if id == "tab_stop_始终允许" || id.lowercased() == "tab_stop_always allow" { return true }
+    let labels = [
+        axString(el, kAXTitleAttribute),
+        axString(el, kAXDescriptionAttribute),
+    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    for lbl in labels where !lbl.isEmpty {
+        if lbl.contains("不允许") || lbl.contains("don't allow") || lbl.contains("don’t allow") {
+            return false
+        }
+        if lbl == "始终允许" || lbl == "always allow" || lbl == "allow always" ||
+            lbl == "全部允许" || lbl.hasPrefix("始终允许") || lbl.hasPrefix("always allow") {
+            return true
+        }
+    }
+    return false
+}
+
+func isAllowOnceButton(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    if isAlwaysAllowButton(el) { return false }
+    let id = axString(el, "AXIdentifier")
+    if id == "tab_stop_允许" || id == "tab_stop_Allow" ||
+        id == "tab_stop_允许一次" || id.lowercased() == "tab_stop_allow once" {
+        return true
+    }
+    let labels = [
+        axString(el, kAXTitleAttribute),
+        axString(el, kAXDescriptionAttribute),
+    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    let exactAllowed: Set<String> = [
+        "允许", "allow", "允许一次", "allow once",
+        "仅允许这一次", "仅这一次", "allow this time", "本次允许",
+    ]
+    for lbl in labels where !lbl.isEmpty {
+        if lbl.contains("不允许") || lbl.contains("don't allow") || lbl.contains("don’t allow") {
+            return false
+        }
+        if exactAllowed.contains(lbl) {
+            return true
+        }
+    }
+    return false
+}
+
+func isContinueButton(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    let id = axString(el, "AXIdentifier")
+    if id == "tab_stop_继续" || id.lowercased() == "tab_stop_continue" { return true }
+    let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "继续" || t == "continue" || d == "继续" || d == "continue"
+}
+
+func isDenyButton(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    let id = axString(el, "AXIdentifier")
+    if id == "tab_stop_拒绝" || id == "tab_stop_不允许" ||
+        id.lowercased() == "tab_stop_deny" || id.lowercased() == "tab_stop_don't allow" {
+        return true
+    }
+    let labels = [
+        axString(el, kAXTitleAttribute),
+        axString(el, kAXDescriptionAttribute),
+    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    let exactDenied: Set<String> = [
+        "拒绝", "不允许", "deny", "don't allow", "don’t allow", "do not allow", "decline", "reject",
+    ]
+    return labels.contains { exactDenied.contains($0) }
+}
+
+func isAllowButton(_ el: AXUIElement) -> Bool {
+    return isAllowOnceButton(el) || isAlwaysAllowButton(el)
 }
 
 func isCardActionButton(_ el: AXUIElement) -> Bool {
-    if isAllowButton(el) { return true }
+    if isAllowButton(el) || isContinueButton(el) || isDenyButton(el) { return true }
     guard axString(el, kAXRoleAttribute) == "AXButton",
           axBool(el, kAXEnabledAttribute) == true else { return false }
     let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let labels = [t, d]
-    let keywords = ["拒绝", "deny", "取消", "cancel", "继续", "continue", "结账", "check out", "登录", "sign in", "验证", "verify", "购买", "pay"]
+    let keywords = ["取消", "cancel", "结账", "check out", "登录", "sign in", "验证", "verify", "购买", "pay", "删除", "delete", "移除", "remove", "重置", "reset", "停止", "stop"]
     return labels.contains { lbl in
         !lbl.isEmpty && keywords.contains(where: { lbl == $0 || lbl.contains($0) })
     }
+}
+
+func isExpandDetailsControl(_ el: AXUIElement) -> Bool {
+    let role = axString(el, kAXRoleAttribute)
+    if role == "AXDisclosureTriangle" {
+        guard axBool(el, kAXEnabledAttribute) ?? true else { return false }
+        if let expanded = axBool(el, kAXValueAttribute) {
+            return !expanded
+        }
+        return axString(el, kAXValueAttribute) == "0"
+    }
+    guard (role == "AXButton" || role == "AXLink" || role == "AXCheckBox"),
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    if isAllowButton(el) || isContinueButton(el) || isDenyButton(el) { return false }
+    let combined = [
+        axString(el, kAXTitleAttribute),
+        axString(el, kAXDescriptionAttribute),
+        axString(el, kAXHelpAttribute),
+    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.joined(separator: " ")
+    guard !combined.isEmpty else { return false }
+    let collapseWords = ["隐藏", "收起", "hide", "collapse", "show less", "less details"]
+    if collapseWords.contains(where: { combined.contains($0) }) {
+        return false
+    }
+    let expandWords = [
+        "显示详情", "查看详情", "展开详情", "展开", "显示更多", "显示命令", "显示代码",
+        "show details", "view details", "more details", "expand", "show more", "show command", "show code",
+    ]
+    return expandWords.contains(where: { combined.contains($0) })
+}
+
+func expandCollapsedCardDetails(_ container: AXUIElement) -> Bool {
+    var controls: [AXUIElement] = []
+    axFindAll(container, maxDepth: 6, pred: isExpandDetailsControl, out: &controls)
+    guard !controls.isEmpty else { return false }
+    var expandedAny = false
+    for ctrl in controls.prefix(3) {
+        if axPress(ctrl) == .success {
+            expandedAny = true
+        }
+    }
+    if expandedAny {
+        usleep(220_000)
+    }
+    return expandedAny
 }
 
 func inspectConfirmationCard(
     _ win: AXUIElement,
     approveIfVerified: Bool,
     expectedCardSha256: String? = nil,
-    sidebarNeedsAttention: Bool = false
-) -> (title: String?, body: String?, sha256: String?, truncated: Bool, approvedTool: String?) {
-    let content = findContentContainer(win)
-    var titleEls: [AXUIElement] = []
-    axFindAll(content, maxDepth: 18, pred: { el in
-        let role = axString(el, kAXRoleAttribute)
-        guard role == "AXStaticText" || role == "AXHeading" else { return false }
-        let candidates = [axString(el, kAXValueAttribute), axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute)]
-        return candidates.contains { txt in
-            matchToolConfirmationTitle(txt) != nil ||
-                txt.contains("结账") || txt.lowercased().contains("check out") ||
-                txt.contains("验证你的身份") || txt.lowercased().contains("verify it's you")
-        }
-    }, out: &titleEls)
+    sidebarNeedsAttention: Bool = false,
+    preferAlwaysAllow: Bool = false,
+    denyIfVerified: Bool = false
+) -> (title: String?, body: String?, sha256: String?, truncated: Bool, approvedTool: String?, approvedTier: String?, denied: Bool, expandedDetails: Bool) {
+    var searchRoots: [AXUIElement] = []
+    // 1. 先扫描附着在主窗上的 AXSheet / AXDialog / AXSystemDialog（文件夹授权、删除确认等常以 Sheet 呈现）
+    var sheets: [AXUIElement] = []
+    axFindAll(win, maxDepth: 6, pred: { el in
+        let r = axString(el, kAXRoleAttribute)
+        let s = axString(el, kAXSubroleAttribute)
+        return r == "AXSheet" || r == "AXPopover" || s == "AXDialog" || s == "AXSystemDialog"
+    }, out: &sheets)
+    searchRoots.append(contentsOf: sheets)
+    // 2. 再扫描右侧内容区内嵌确认卡片
+    searchRoots.append(findContentContainer(win))
 
-    guard !titleEls.isEmpty else {
-        return (nil, nil, nil, false, nil)
+    var titleCandidates: [(el: AXUIElement, root: AXUIElement, isSheet: Bool)] = []
+    for (idx, root) in searchRoots.enumerated() {
+        let isSheet = idx < sheets.count
+        var found: [AXUIElement] = []
+        axFindAll(root, maxDepth: 18, pred: { el in
+            let role = axString(el, kAXRoleAttribute)
+            guard role == "AXStaticText" || role == "AXHeading" else { return false }
+            let candidates = [axString(el, kAXValueAttribute), axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute)]
+            return candidates.contains { matchConfirmationCardCategory($0) != nil }
+        }, out: &found)
+        for el in found.reversed() {
+            titleCandidates.append((el, root, isSheet))
+        }
     }
 
-    let uiLabelNoise: Set<String> = ["允许", "Allow", "拒绝", "Deny", "取消", "Cancel", "始终允许", "Always Allow"]
-    for titleEl in titleEls.reversed() {
+    guard !titleCandidates.isEmpty else {
+        return (nil, nil, nil, false, nil, nil, false, false)
+    }
+
+    let uiLabelNoise: Set<String> = [
+        "允许", "Allow", "允许一次", "Allow once", "仅允许这一次", "Allow this time",
+        "始终允许", "Always Allow", "Always allow",
+        "拒绝", "Deny", "不允许", "Don't allow", "Don’t allow", "Do not allow",
+        "取消", "Cancel", "继续", "Continue",
+        "显示详情", "隐藏详情", "展开", "收起", "Show details", "Hide details", "Expand", "Collapse",
+    ]
+
+    for item in titleCandidates {
+        let titleEl = item.el
         let rawTitle = [axString(titleEl, kAXValueAttribute), axString(titleEl, kAXTitleAttribute), axString(titleEl, kAXDescriptionAttribute)]
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-        let matchedTool = matchToolConfirmationTitle(rawTitle)
+        guard let catInfo = matchConfirmationCardCategory(rawTitle) else { continue }
+        let category = catInfo.category
+        let matchedTool = catInfo.toolName
 
         var cardContainer = axParent(titleEl)
-        var cardBodyTexts: [String] = []
-        var allowBtn: AXUIElement? = nil
+        var resolvedContainer: AXUIElement? = nil
+        var allowOnceBtn: AXUIElement? = nil
+        var alwaysAllowBtn: AXUIElement? = nil
+        var continueBtn: AXUIElement? = nil
+        var denyBtn: AXUIElement? = nil
         var hasActionBtn = false
 
-        for _ in 0..<4 {
+        for _ in 0..<5 {
             guard let container = cardContainer, !CFEqual(container, win) else { break }
-            var texts: [String] = []
-            collectContentTexts(container, maxDepth: 5, skipEl: titleEl, out: &texts)
-            let filtered = texts.filter { t in
-                t != rawTitle && !uiLabelNoise.contains(t)
-            }
-            if !filtered.isEmpty { cardBodyTexts = filtered }
+            var onceBtns: [AXUIElement] = []
+            var alwaysBtns: [AXUIElement] = []
+            var contBtns: [AXUIElement] = []
+            var denyBtns: [AXUIElement] = []
+            var actionBtns: [AXUIElement] = []
+            axFindAll(container, maxDepth: 5, pred: isAllowOnceButton, out: &onceBtns)
+            axFindAll(container, maxDepth: 5, pred: isAlwaysAllowButton, out: &alwaysBtns)
+            axFindAll(container, maxDepth: 5, pred: isContinueButton, out: &contBtns)
+            axFindAll(container, maxDepth: 5, pred: isDenyButton, out: &denyBtns)
+            axFindAll(container, maxDepth: 5, pred: isCardActionButton, out: &actionBtns)
 
-            var allowBtns: [AXUIElement] = []
-            axFindAll(container, maxDepth: 4, pred: isAllowButton, out: &allowBtns)
-            if allowBtns.count == 1 {
-                allowBtn = allowBtns[0]
+            let primaryCount = onceBtns.count + alwaysBtns.count + contBtns.count + denyBtns.count
+            if primaryCount > 0 && onceBtns.count <= 1 && alwaysBtns.count <= 1 && contBtns.count <= 1 && denyBtns.count <= 1 && actionBtns.count <= 8 {
+                allowOnceBtn = onceBtns.first
+                alwaysAllowBtn = alwaysBtns.first
+                continueBtn = contBtns.first
+                denyBtn = denyBtns.first
                 hasActionBtn = true
+                resolvedContainer = container
                 break
             }
-            var actionBtns: [AXUIElement] = []
-            axFindAll(container, maxDepth: 4, pred: isCardActionButton, out: &actionBtns)
-            if !actionBtns.isEmpty {
+            if !actionBtns.isEmpty && actionBtns.count <= 8 {
                 hasActionBtn = true
+                if resolvedContainer == nil {
+                    resolvedContainer = container
+                }
             }
             cardContainer = axParent(container)
         }
 
-        if matchedTool != nil {
-            guard allowBtn != nil else { continue }
+        if resolvedContainer == nil && item.isSheet {
+            resolvedContainer = item.root
+        }
+
+        let requiresStrictBtn = (category == "tool" || category == "folder_access" || category == "network_canvas" || category == "backup_fallback" || category == "mcp_computer_use")
+        if requiresStrictBtn {
+            guard allowOnceBtn != nil || alwaysAllowBtn != nil || continueBtn != nil || denyBtn != nil else { continue }
         } else {
-            guard sidebarNeedsAttention || hasActionBtn else { continue }
+            guard item.isSheet || sidebarNeedsAttention || hasActionBtn else { continue }
+        }
+
+        guard let finalContainer = resolvedContainer else { continue }
+
+        // 自动点击折叠的“显示详情 / 展开”后再提取正文并计算 SHA-256，防止折叠隐藏恶意载荷
+        let expandedDetails = expandCollapsedCardDetails(finalContainer)
+        if expandedDetails {
+            var onceBtns: [AXUIElement] = []
+            var alwaysBtns: [AXUIElement] = []
+            var contBtns: [AXUIElement] = []
+            var denyBtns: [AXUIElement] = []
+            axFindAll(finalContainer, maxDepth: 5, pred: isAllowOnceButton, out: &onceBtns)
+            axFindAll(finalContainer, maxDepth: 5, pred: isAlwaysAllowButton, out: &alwaysBtns)
+            axFindAll(finalContainer, maxDepth: 5, pred: isContinueButton, out: &contBtns)
+            axFindAll(finalContainer, maxDepth: 5, pred: isDenyButton, out: &denyBtns)
+            allowOnceBtn = onceBtns.first ?? allowOnceBtn
+            alwaysAllowBtn = alwaysBtns.first ?? alwaysAllowBtn
+            continueBtn = contBtns.first ?? continueBtn
+            denyBtn = denyBtns.first ?? denyBtn
+        }
+
+        var texts: [String] = []
+        collectContentTexts(finalContainer, maxDepth: 6, skipEl: titleEl, out: &texts)
+        let cardBodyTexts = texts.filter { t in
+            t != rawTitle && !uiLabelNoise.contains(t)
         }
 
         let fullBody = cardBodyTexts.joined(separator: "\n")
@@ -1191,20 +2060,50 @@ func inspectConfirmationCard(
         let cardSha = sha256Hex("\(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))\n---\n\(bodyJoined.trimmingCharacters(in: .whitespacesAndNewlines))")
 
         var approved: String? = nil
-        if approveIfVerified,
-           !isTruncated,
-           let expected = expectedCardSha256, !expected.isEmpty,
-           expected.lowercased() == cardSha.lowercased(),
-           let btn = allowBtn,
-           let toolName = matchedTool {
-            if axPress(btn) == .success {
-                approved = toolName
+        var approvedTier: String? = nil
+        var denied = false
+
+        let shaMatched = !isTruncated && (expectedCardSha256?.isEmpty == false) &&
+            (expectedCardSha256!.lowercased() == cardSha.lowercased())
+
+        if denyIfVerified && shaMatched {
+            if let dBtn = denyBtn, axPress(dBtn) == .success {
+                denied = true
+            }
+        } else if approveIfVerified && shaMatched {
+            var chosenBtn: AXUIElement? = nil
+            var chosenTier: String? = nil
+            if category == "backup_fallback" {
+                if let cBtn = continueBtn {
+                    chosenBtn = cBtn
+                    chosenTier = "continue"
+                } else if let oBtn = allowOnceBtn {
+                    chosenBtn = oBtn
+                    chosenTier = "allow_once"
+                }
+            } else if preferAlwaysAllow {
+                if let aBtn = alwaysAllowBtn {
+                    chosenBtn = aBtn
+                    chosenTier = "always_allow"
+                } else if let oBtn = allowOnceBtn {
+                    chosenBtn = oBtn
+                    chosenTier = "allow_once"
+                }
+            } else {
+                if let oBtn = allowOnceBtn {
+                    chosenBtn = oBtn
+                    chosenTier = "allow_once"
+                }
+            }
+            if let btn = chosenBtn, axPress(btn) == .success {
+                approved = matchedTool ?? category
+                approvedTier = chosenTier
             }
         }
-        return (rawTitle, bodyJoined, cardSha, isTruncated, approved)
+        return (rawTitle, bodyJoined, cardSha, isTruncated, approved, approvedTier, denied, expandedDetails)
     }
 
-    return (nil, nil, nil, false, nil)
+    return (nil, nil, nil, false, nil, nil, false, false)
 }
 
 // MARK: - Sidebar Conversation Lookup
@@ -1388,7 +2287,7 @@ if cmd == "--version" || cmd == "-v" {
 }
 
 if cmd == "--help" || cmd == "-h" {
-    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-offload <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version>"))
+    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-offload <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot [--approve-verified-card] [--prefer-always-allow] [--deny-card] [--expected-card-sha256 <hex>]|test-model-match|--version>"))
 }
 
 // 零 GUI 依赖纯算法自测入口（供本地与 GitHub Actions macOS CI 校验精确模型匹配算法）
@@ -1424,7 +2323,9 @@ if cmd == "check" {
         caps["new_window"] = findMenuItem(axApp, titles: ["新窗口", "新建窗口", "New Window"]) != nil
         caps["new_temp_chat"] = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) != nil
         caps["next_model"] = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) != nil
-        caps["switch_to_task"] = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) != nil
+        caps["switch_to_task"] = (findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) != nil) ||
+            (findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil) ||
+            (wins.first.flatMap { axFind($0, maxDepth: 16, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) } != nil)
         caps["switch_to_chat"] = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil
     }
     emitAndExit(HelperOutput(
@@ -1787,30 +2688,66 @@ if cmd == "run-deep-research" {
             return false
         }
 
-        let planReady = waitUntil(timeoutSec: min(120.0, timeoutSec), intervalMs: 400) {
-            if findStartResearchButton(win) != nil { return true }
-            var nodes: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 16, out: &nodes)
+        let planWaitStart = CFAbsoluteTimeGetCurrent()
+        let planWaitSec = min(max(300.0, timeoutSec * 0.6), max(180.0, timeoutSec))
+        let planThinkingCapSec = max(planWaitSec, timeoutSec * 0.85)
+        var planReady = false
+        var planRateFlags: (rateLimited: Bool, quotaExhausted: Bool) = (false, false)
+        var planFailedTurnMsg: String? = nil
+
+        while true {
+            if findStartResearchButton(win) != nil {
+                planReady = true
+                break
+            }
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                planFailedTurnMsg = failedTurn.message ?? "未知错误"
+                break
+            }
+            let nodes = collectNonSidebarContentTexts(win, maxDepth: 28)
             let flags = detectRateLimitOrQuotaFromNodes(Array(nodes.suffix(4)))
-            return flags.rateLimited || flags.quotaExhausted
+            if flags.rateLimited || flags.quotaExhausted {
+                planRateFlags = flags
+                break
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - planWaitStart
+            let stillThinking = (findStopButton(win) != nil)
+            if elapsed >= planWaitSec {
+                if !stillThinking || elapsed >= planThinkingCapSec {
+                    break
+                }
+            }
+            usleep(400_000)
         }
 
-        var planTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &planTexts)
-        let flags = detectRateLimitOrQuotaFromNodes(Array(planTexts.suffix(4)))
-        if flags.rateLimited || flags.quotaExhausted {
+        if let errMsg = planFailedTurnMsg {
             finishDr(HelperOutput(
                 ok: false,
-                code: 19,
-                error: flags.quotaExhausted ? "Deep Research 配额已达上限" : "Deep Research 触发限流",
+                code: 18,
+                error: "Gemini.app 服务端回合错误: \(errMsg)",
                 model_actual: actualModel.isEmpty ? nil : actualModel,
-                rate_limited: flags.rateLimited,
-                quota_exhausted: flags.quotaExhausted,
                 conv_id: trackedConvId
             ))
         }
 
-        capturedPlan = planTexts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let planNodesForFlags = collectNonSidebarContentTexts(win, maxDepth: 28)
+        let tailFlags = detectRateLimitOrQuotaFromNodes(Array(planNodesForFlags.suffix(4)))
+        let finalRateLimited = planRateFlags.rateLimited || tailFlags.rateLimited
+        let finalQuotaExhausted = planRateFlags.quotaExhausted || tailFlags.quotaExhausted
+        if finalRateLimited || finalQuotaExhausted {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 19,
+                error: finalQuotaExhausted ? "Deep Research 配额已达上限" : "Deep Research 触发限流",
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                rate_limited: finalRateLimited,
+                quota_exhausted: finalQuotaExhausted,
+                conv_id: trackedConvId
+            ))
+        }
+
+        capturedPlan = extractDeepResearchPlanText(win)
         if !planReady || findStartResearchButton(win) == nil {
             finishDr(HelperOutput(
                 ok: false,
@@ -1853,9 +2790,7 @@ if cmd == "run-deep-research" {
         guard let editBtn = findEditPlanButton(win) else {
             finishDr(HelperOutput(ok: false, code: 16, error: "未找到 Deep Research 修改计划按钮（tab_stop_修改计划 / Edit plan）", conv_id: trackedConvId))
         }
-        var preEditTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &preEditTexts)
-        let preEditJoined = preEditTexts.joined(separator: "\n")
+        let preEditJoined = collectNonSidebarContentTexts(win, maxDepth: 28).joined(separator: "\n")
 
         _ = axPress(editBtn)
         usleep(350_000)
@@ -1877,28 +2812,56 @@ if cmd == "run-deep-research" {
                 sawOldGoneOrBusy = true
                 return true
             }
-            var curTexts: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
-            return curTexts.joined(separator: "\n") != preEditJoined
+            let curJoined = collectNonSidebarContentTexts(win, maxDepth: 28).joined(separator: "\n")
+            return curJoined != preEditJoined
         }
 
+        let editWaitStart = CFAbsoluteTimeGetCurrent()
+        let editPlanWaitSec = min(max(300.0, timeoutSec * 0.6), max(180.0, timeoutSec))
+        let editThinkingCapSec = max(editPlanWaitSec, timeoutSec * 0.85)
         var editRateFlags: (rateLimited: Bool, quotaExhausted: Bool) = (false, false)
-        let revisedReady = waitUntil(timeoutSec: min(120.0, timeoutSec), intervalMs: 400) {
-            var curTexts: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
+        var editFailedTurnMsg: String? = nil
+        var revisedReady = false
+
+        while true {
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                editFailedTurnMsg = failedTurn.message ?? "未知错误"
+                break
+            }
+            let curTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
             let curJoined = curTexts.joined(separator: "\n")
             let busy = isDeepResearchStillRunning(win)
             if !busy {
                 let flags = detectRateLimitOrQuotaFromNodes(Array(curTexts.suffix(4)))
                 if flags.rateLimited || flags.quotaExhausted {
                     editRateFlags = flags
-                    return true
+                    break
                 }
             } else {
                 sawOldGoneOrBusy = true
             }
-            guard !busy, findStartResearchButton(win) != nil else { return false }
-            return sawOldGoneOrBusy || curJoined != preEditJoined
+            if !busy, findStartResearchButton(win) != nil, (sawOldGoneOrBusy || curJoined != preEditJoined) {
+                revisedReady = true
+                break
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - editWaitStart
+            let stillThinking = (findStopButton(win) != nil)
+            if elapsed >= editPlanWaitSec {
+                if !stillThinking || elapsed >= editThinkingCapSec {
+                    break
+                }
+            }
+            usleep(400_000)
+        }
+        if let errMsg = editFailedTurnMsg {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 18,
+                error: "Gemini.app 服务端回合错误: \(errMsg)",
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                conv_id: trackedConvId
+            ))
         }
         if editRateFlags.rateLimited || editRateFlags.quotaExhausted {
             finishDr(HelperOutput(
@@ -1920,25 +2883,54 @@ if cmd == "run-deep-research" {
                 conv_id: trackedConvId
             ))
         }
+        capturedPlan = extractDeepResearchPlanText(win)
     }
 
-    guard let startBtn = findStartResearchButton(win) else {
-        finishDr(HelperOutput(
-            ok: false,
-            code: 16,
-            error: "未找到 Deep Research 开始研究按钮（tab_stop_开始研究 / Start research）",
-            conv_id: trackedConvId
-        ))
+    let alreadyRunningOrCanvas = (phase == "confirm") &&
+        (isDeepResearchStillRunning(win) || hasCanvasEntryChip(win)) &&
+        (findStartResearchButton(win) == nil)
+    var preStartSet = Set<String>()
+
+    if !alreadyRunningOrCanvas {
+        guard let startBtn = findStartResearchButton(win) else {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 16,
+                error: "未找到 Deep Research 开始研究按钮（tab_stop_开始研究 / Start research）",
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                conv_id: trackedConvId
+            ))
+        }
+
+        preStartSet = Set(collectNonSidebarContentTexts(win, maxDepth: 28))
+        let triggerRes = triggerStartResearchWithVerification(win, initialButton: startBtn)
+        if !triggerRes.started {
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                finishDr(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: "Gemini.app 服务端回合错误: \(failedTurn.message ?? "未知错误")",
+                    model_actual: actualModel.isEmpty ? nil : actualModel,
+                    research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                    conv_id: trackedConvId
+                ))
+            }
+            finishDr(HelperOutput(
+                ok: false,
+                code: 16,
+                error: triggerRes.error ?? "触发 Deep Research 开始研究后未检测到研究启动",
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                ready_to_start: findStartResearchButton(win) != nil,
+                conv_id: trackedConvId
+            ))
+        }
+        usleep(500_000)
     }
 
-    var preStartTexts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 20, out: &preStartTexts)
-    let preStartSet = Set(preStartTexts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-
-    _ = axPress(startBtn)
-    usleep(500_000)
-
-    // 单主窗口全程持锁等待 Deep Research 完成（支持 Canvas 与无 Canvas 双稳态收敛 + 限流/配额早退）
+    // 单主窗口全程持锁等待 Deep Research 完成（支持 Canvas 与无 Canvas 双稳态收敛 + 限流/配额/1076 早退）
     let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
     var canvasReadyTicks = 0
     var textStableTicks = 0
@@ -1946,18 +2938,23 @@ if cmd == "run-deep-research" {
     var finished = false
     while CFAbsoluteTimeGetCurrent() < deadline {
         let busy = isDeepResearchStillRunning(win)
-        let hasCanvas = axFind(win, maxDepth: 18, pred: { el in
-            let id = axString(el, "AXIdentifier")
-            return id == "canvas-entry-chip" || id == "canvas-open-button"
-        }) != nil
+        let hasCanvas = hasCanvasEntryChip(win)
 
-        var curTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
-        let deltaNodes = curTexts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !preStartSet.contains($0) }
+        let curTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
+        let deltaNodes = curTexts.filter { !$0.isEmpty && !preStartSet.contains($0) }
 
         if !busy {
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                finishDr(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: "Gemini.app 服务端回合错误: \(failedTurn.message ?? "未知错误")",
+                    model_actual: actualModel.isEmpty ? nil : actualModel,
+                    research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                    conv_id: trackedConvId
+                ))
+            }
             let flags = detectRateLimitOrQuotaFromNodes(Array(deltaNodes.suffix(4)))
             if flags.rateLimited || flags.quotaExhausted {
                 finishDr(HelperOutput(
@@ -2005,10 +3002,8 @@ if cmd == "run-deep-research" {
     }
 
     let canvasRes = extractCanvasContent(win, preferCode: false)
-    var bodyTexts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 20, out: &bodyTexts)
+    let bodyTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
     let deltaFallback = bodyTexts
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty && !preStartSet.contains($0) }
         .joined(separator: "\n")
     let finalReport = (canvasRes.content?.isEmpty == false) ? canvasRes.content! : deltaFallback
@@ -2218,6 +3213,7 @@ if cmd == "dispatch-task-slot" {
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
+    let mountDir = (argValue("--mount-dir") ?? argValue("--dir") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
     let uiLockFd = acquireUiDispatchLock()
     func unlockAndEmit(_ out: HelperOutput) -> Never {
@@ -2284,9 +3280,47 @@ if cmd == "dispatch-task-slot" {
         unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
     }
 
+    if !ensureTaskModeActive(axApp, win) {
+        unlockAndEmit(HelperOutput(
+            ok: false,
+            code: 13,
+            error: "任务槽位 \(convId) 未处于任务模式且无法切换至任务模式",
+            conv_id: convId,
+            conv_found: true
+        ))
+    }
+
+    var boundFolder: String? = nil
+    if !mountDir.isEmpty {
+        let bindRes = bindTaskFolderInComposer(win, mountDir: mountDir)
+        if !bindRes.ok {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: bindRes.error ?? "任务槽位文件夹绑定失败: \(mountDir)",
+                conv_id: convId,
+                conv_found: true
+            ))
+        }
+        boundFolder = bindRes.boundPath
+    }
+
     let baselineLastText = extractLatestAssistantTurnText(win)
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+    if !modelCandidates.isEmpty && !modelSel.ok {
+        restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
+        unlockAndEmit(HelperOutput(
+            ok: false,
+            code: 15,
+            error: "任务模式未能切换至目标模型（期望: \(modelCandidates.joined(separator: ", "))，当前: \(modelSel.actual)）",
+            model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
+            available_models: modelSel.seen,
+            conv_id: convId,
+            conv_found: true,
+            bound_folder: boundFolder
+        ))
+    }
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
     if !sendRes.ok {
         restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
@@ -2296,7 +3330,8 @@ if cmd == "dispatch-task-slot" {
             error: sendRes.error,
             model_actual: modelSel.actual,
             conv_id: convId,
-            maybe_sent: sendRes.maybeSent
+            maybe_sent: sendRes.maybeSent,
+            bound_folder: boundFolder
         ))
     }
 
@@ -2308,7 +3343,8 @@ if cmd == "dispatch-task-slot" {
         model_changed: modelSel.changed,
         conv_id: convId,
         last_assistant_text: baselineLastText,
-        backup_skipped: sendRes.backupSkipped
+        backup_skipped: sendRes.backupSkipped,
+        bound_folder: boundFolder
     ))
 }
 
@@ -2317,6 +3353,8 @@ if cmd == "poll-task-slot" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 需要 --conv-id"))
     }
     let approveVerified = hasFlag("--approve-verified-card")
+    let preferAlwaysAllow = hasFlag("--prefer-always-allow")
+    let denyCard = hasFlag("--deny-card")
     let expectedCardSha = argValue("--expected-card-sha256")
     let uiLockFd = acquireUiDispatchLock()
     func unlockAndEmit(_ out: HelperOutput) -> Never {
@@ -2337,26 +3375,34 @@ if cmd == "poll-task-slot" {
     var cardBody: String? = nil
     var cardSha: String? = nil
     var cardTruncated: Bool? = nil
+    var cardDetailsExpanded: Bool? = nil
     var approvedTool: String? = nil
+    var approvedTier: String? = nil
+    var deniedCard: Bool? = nil
     var lastText: String? = nil
     var bodyJoined = ""
     var tailBannerNodes: [String] = []
     var failedTurnErr: String? = nil
 
-    if flags.needsAttention || approveVerified || !flags.inProgress {
+    if flags.needsAttention || approveVerified || denyCard || !flags.inProgress {
         _ = axPress(slot.el)
         usleep(350_000)
         let card = inspectConfirmationCard(
             win,
             approveIfVerified: approveVerified,
             expectedCardSha256: expectedCardSha,
-            sidebarNeedsAttention: flags.needsAttention
+            sidebarNeedsAttention: flags.needsAttention,
+            preferAlwaysAllow: preferAlwaysAllow,
+            denyIfVerified: denyCard
         )
         cardTitle = card.title
         cardBody = card.body
         cardSha = card.sha256
         cardTruncated = card.truncated ? true : nil
+        cardDetailsExpanded = card.expandedDetails ? true : nil
         approvedTool = card.approvedTool
+        approvedTier = card.approvedTier
+        deniedCard = card.denied ? true : nil
 
         if cardTitle == nil {
             let ft = inspectFailedTurnError(win, dismissIfPresent: false)
@@ -2398,20 +3444,23 @@ if cmd == "poll-task-slot" {
         conv_id: convId,
         conv_found: true,
         in_progress: flags.inProgress || hasStop,
-        needs_attention: flags.needsAttention || (cardTitle != nil && approvedTool == nil),
+        needs_attention: flags.needsAttention || (cardTitle != nil && approvedTool == nil && deniedCard != true),
         confirmation_title: cardTitle,
         confirmation_body: cardBody,
         confirmation_sha256: cardSha,
         confirmation_truncated: cardTruncated,
+        confirmation_details_expanded: cardDetailsExpanded,
         approved_tool: approvedTool,
+        approved_button_tier: approvedTier,
+        denied_card: deniedCard,
         last_assistant_text: lastText,
         body_text: bodyJoined
     ))
 }
 
 if cmd == "prepare-task-pool" {
-    guard let mountDir = argValue("--dir"), !mountDir.isEmpty else {
-        emitAndExit(HelperOutput(ok: false, code: 2, error: "prepare-task-pool 需要 --dir"))
+    guard let mountDir = (argValue("--mount-dir") ?? argValue("--dir")), !mountDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        emitAndExit(HelperOutput(ok: false, code: 2, error: "prepare-task-pool 需要 --dir 或 --mount-dir"))
     }
     let count = max(1, min(6, Int(argValue("--count") ?? "6") ?? 6))
     let modelCandidates = (argValue("--model") ?? "")
@@ -2431,6 +3480,7 @@ if cmd == "prepare-task-pool" {
     _ = ensureSidebarOpen(win)
     var createdIds: [String] = []
     var lastServerErr: String? = nil
+    var lastBoundFolder: String? = nil
 
     for idx in 1...count {
         let beforeIds = Set(listSidebarConvIds(win))
@@ -2438,19 +3488,42 @@ if cmd == "prepare-task-pool" {
         _ = waitUntil(timeoutSec: 2.5, intervalMs: 100) {
             axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
         }
-        if let taskBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
-            _ = axPress(taskBtn)
-            usleep(350_000)
-        } else {
-            setAppMainWindowQuietly(win)
-            if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
-                _ = axPress(swTask)
-                usleep(350_000)
-            }
+        if !ensureTaskModeActive(axApp, win) {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: "无法切换至 Gemini.app 任务模式（槽位 \(idx)/\(count)）",
+                conv_ids: createdIds.isEmpty ? nil : createdIds,
+                bound_folder: lastBoundFolder
+            ))
         }
 
+        let bindRes = bindTaskFolderInComposer(win, mountDir: mountDir)
+        if !bindRes.ok {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: bindRes.error ?? "任务模式文件夹绑定失败: \(mountDir)",
+                conv_ids: createdIds.isEmpty ? nil : createdIds,
+                bound_folder: lastBoundFolder
+            ))
+        }
+        lastBoundFolder = bindRes.boundPath
+
         if !modelCandidates.isEmpty {
-            _ = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+            let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+            if !modelSel.ok {
+                restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
+                unlockAndEmit(HelperOutput(
+                    ok: false,
+                    code: 15,
+                    error: "任务模式未能切换至目标模型（期望: \(modelCandidates.joined(separator: ", "))，当前: \(modelSel.actual)）",
+                    model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
+                    available_models: modelSel.seen,
+                    conv_ids: createdIds.isEmpty ? nil : createdIds,
+                    bound_folder: lastBoundFolder
+                ))
+            }
         }
 
         let seed = "[gemini-offload-pool slot=\(idx)/\(count) mount=\(mountDir)] 初始化只读任务复用槽位，请仅回复 OK。"
@@ -2511,8 +3584,9 @@ if cmd == "prepare-task-pool" {
     unlockAndEmit(HelperOutput(
         ok: !createdIds.isEmpty,
         code: createdIds.isEmpty ? 13 : 0,
-        message: "已预建 \(createdIds.count)/\(count) 个后台只读任务复用槽位（请确认已在 Gemini.app 设置 → 任务 → 关联的文件夹添加 \(mountDir)）\(serverNote)",
-        conv_ids: createdIds
+        message: "已预建 \(createdIds.count)/\(count) 个后台只读任务复用槽位（已绑定目录 \(lastBoundFolder ?? mountDir)）\(serverNote)",
+        conv_ids: createdIds,
+        bound_folder: lastBoundFolder
     ))
 }
 
