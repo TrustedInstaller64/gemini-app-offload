@@ -142,7 +142,6 @@ _PYTHON_READONLY_ALLOWED_MODULES = {
     "unicodedata",
     "heapq",
     "bisect",
-    "operator",
     "pprint",
     "difflib",
     "enum",
@@ -154,6 +153,27 @@ _PYTHON_READONLY_ALLOWED_MODULES = {
     "tomllib",
     "io",
     "os",
+}
+
+_PYTHON_FORBIDDEN_MODULE_REEXPORTS = {
+    "os",
+    "sys",
+    "io",
+    "_io",
+    "posix",
+    "nt",
+    "posixpath",
+    "ntpath",
+    "genericpath",
+    "subprocess",
+    "_posixsubprocess",
+    "shutil",
+    "socket",
+    "ctypes",
+    "builtins",
+    "importlib",
+    "tempfile",
+    "codecs",
 }
 
 _PYTHON_SAFE_OS_ATTRS = {
@@ -206,6 +226,8 @@ _PYTHON_BLOCKED_NAMES = {
     "setattr",
     "delattr",
     "getattr",
+    "attrgetter",
+    "methodcaller",
     "globals",
     "locals",
     "vars",
@@ -235,6 +257,43 @@ _PYTHON_BLOCKED_WRITE_METHODS = {
     "lchmod",
     "symlink_to",
     "hardlink_to",
+    "system",
+    "popen",
+    "remove",
+    "removedirs",
+    "renames",
+    "makedirs",
+    "chown",
+    "lchown",
+    "symlink",
+    "link",
+    "kill",
+    "killpg",
+    "fork",
+    "forkpty",
+    "chdir",
+    "fchdir",
+    "chroot",
+    "putenv",
+    "unsetenv",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "posix_spawn",
+    "posix_spawnp",
 }
 
 _PYTHON_SENSITIVE_DOTNAMES = {
@@ -1342,8 +1401,10 @@ class SubagentsBridge:
                             f"readonly_python_disallowed_module:{alias.name}",
                             f"run_python 禁止导入受限子模块 {alias.name}",
                         )
-                    local_name = alias.asname or top
-                    imported_modules[local_name] = alias.name
+                    if alias.asname:
+                        imported_modules[alias.asname] = alias.name
+                    else:
+                        imported_modules[top] = top
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 top = mod.split(".")[0] if mod else ""
@@ -1363,6 +1424,11 @@ class SubagentsBridge:
                             f"readonly_python_wildcard_import:{top}",
                             f"run_python 禁止通配符导入模块 {mod}",
                         )
+                    if alias.name in _PYTHON_FORBIDDEN_MODULE_REEXPORTS:
+                        return _block(
+                            f"readonly_python_forbidden_reexport:{alias.name}",
+                            f"run_python 禁止从模块 {mod} 导入跨模块重导出的受限子模块 {alias.name}",
+                        )
                     if mod == "os" and alias.name not in _PYTHON_SAFE_OS_ATTRS:
                         return _block(
                             f"readonly_python_blocked_os:{alias.name}",
@@ -1380,11 +1446,26 @@ class SubagentsBridge:
                         )
                     local_name = alias.asname or alias.name
                     imported_symbols[local_name] = (mod, alias.name)
+                    if mod == "os" and alias.name == "path":
+                        imported_modules[local_name] = "os.path"
             elif isinstance(node, ast.Assign):
                 if _is_path_expr(node.value):
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             path_vars.add(target.id)
+
+        # 预扫描合法链式 os.path.<safe_attr> 访问，防止 p = os.path 别名逃逸
+        safe_os_path_attr_nodes: set[int] = set()
+        for outer in ast.walk(tree):
+            if (
+                isinstance(outer, ast.Attribute)
+                and isinstance(outer.value, ast.Attribute)
+                and outer.value.attr == "path"
+                and isinstance(outer.value.value, ast.Name)
+                and imported_modules.get(outer.value.value.id) == "os"
+                and outer.attr in _PYTHON_SAFE_OS_PATH_ATTRS
+            ):
+                safe_os_path_attr_nodes.add(id(outer.value))
 
         # 第二遍：预验直接调用（open / .open / str.replace / 1-arg type），并收集受限模块安全属性访问位置
         verified_open_name_nodes: set[int] = set()
@@ -1453,6 +1534,11 @@ class SubagentsBridge:
                         f"readonly_python_blocked_dunder:{node.attr}",
                         f"run_python 禁止访问反射/魔术属性 {node.attr}",
                     )
+                if node.attr in _PYTHON_FORBIDDEN_MODULE_REEXPORTS:
+                    return _block(
+                        f"readonly_python_forbidden_reexport:{node.attr}",
+                        f"run_python 禁止访问跨模块重导出的受限模块属性 .{node.attr}",
+                    )
                 if node.attr in _PYTHON_BLOCKED_NAMES:
                     return _block(
                         f"readonly_python_blocked_attr:{node.attr}",
@@ -1477,7 +1563,13 @@ class SubagentsBridge:
                 if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
                     mod_full = imported_modules[node.value.id]
                     if mod_full == "os":
-                        if node.attr not in _PYTHON_SAFE_OS_ATTRS:
+                        if node.attr == "path":
+                            if id(node) not in safe_os_path_attr_nodes:
+                                return _block(
+                                    "readonly_python_aliased_os_path",
+                                    "run_python 禁止将 os.path 作为别名变量或用于非白名单链式调用",
+                                )
+                        elif node.attr not in _PYTHON_SAFE_OS_ATTRS:
                             return _block(
                                 f"readonly_python_blocked_os:{node.attr}",
                                 f"run_python 禁止访问 os 非只读接口 os.{node.attr}",
@@ -1773,15 +1865,6 @@ class SubagentsBridge:
                     "matched_rule": "readonly_folder_missing_body",
                 }
             cands = self._extract_candidate_paths(body, workspace_root=workspace_root)
-            if workspace_root and not cands:
-                return {
-                    "decision": "needs_human",
-                    "risk_level": "medium",
-                    "button_tier": "none",
-                    "auto_deny": False,
-                    "reason": "未能从文件夹访问卡片正文提取合法路径，转人工确认",
-                    "matched_rule": "readonly_folder_no_path",
-                }
             for cand in cands:
                 st_p, rsn_p = self._check_path_against_workspace(cand, workspace_root)
                 if st_p == "block":
@@ -1793,6 +1876,17 @@ class SubagentsBridge:
                         "reason": rsn_p,
                         "matched_rule": "readonly_folder_block",
                     }
+            if not workspace_root or not cands:
+                return {
+                    "decision": "needs_human",
+                    "risk_level": "medium",
+                    "button_tier": "none",
+                    "auto_deny": False,
+                    "reason": "未配置授权工作区或未能从文件夹访问卡片提取明确目录路径，拒绝盲批放行",
+                    "matched_rule": "readonly_folder_unverified",
+                }
+            for cand in cands:
+                st_p, rsn_p = self._check_path_against_workspace(cand, workspace_root)
                 if st_p != "ok":
                     return {
                         "decision": "needs_human",

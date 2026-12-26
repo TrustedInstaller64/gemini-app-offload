@@ -467,11 +467,33 @@ class TestPermissionAstAndCards(unittest.TestCase):
             "import os\nf = os.system\nf('id')",
             "().__class__.__bases__[0].__subclasses__()",
             "g = getattr\ng(object, '__subclasses__')()",
+            # Review Revision 1 回归：跨模块重导出、operator 反射与 os.path 别名逃逸
+            "import pathlib\npathlib.os.system('id')",
+            "from pathlib import os as leaked_os\nleaked_os.system('id')",
+            "import uuid\nuuid.os.system('id')",
+            "import csv\ncsv.sys.exit(1)",
+            "import os\nos.path.os.system('id')",
+            "import os\np = os.path\np.exists('/Users/demo/workspace/a.txt')",
+            "from os import path\np = path\np.exists('/Users/demo/workspace/a.txt')",
+            "import os.path\nos.system('id')",
+            "import operator\noperator.attrgetter('__class__')(1)",
+            "from operator import methodcaller\nmethodcaller('write_text', 'x')",
         ]
         for idx, snippet in enumerate(blocked_snippets):
             with self.subTest(blocked_idx=idx, snippet=snippet):
                 res = self.bridge.audit_readonly_card('要运行“run_python”吗？', snippet, ws)
                 self.assertEqual(res["decision"], "block", msg=f"预期 block，实际 {res}")
+
+        # Review Revision 1 回归：import os.path（无 as）、import os.path as osp 与 from os import path 合法只读调用放行
+        for safe_os_path_snippet in (
+            f"import os.path\nprint(os.path.exists('{ws}/README.md'))",
+            f"import os.path as osp\nprint(osp.join('{ws}', 'README.md'))",
+            f"from os import path\nprint(path.isfile('{ws}/README.md'))",
+            f"import os\nprint(os.path.basename('{ws}/README.md'))",
+        ):
+            with self.subTest(safe_os_path_snippet=safe_os_path_snippet):
+                res = self.bridge.audit_readonly_card('要运行“run_python”吗？', safe_os_path_snippet, ws)
+                self.assertEqual(res["decision"], "allow", msg=f"预期 allow，实际 {res}")
 
         # 工作区外普通只读路径 -> needs_human
         outside_py = "open('/Users/demo/other-project/notes.md', 'r').read()"
@@ -479,6 +501,32 @@ class TestPermissionAstAndCards(unittest.TestCase):
             self.bridge.audit_readonly_card('要运行“run_python”吗？', outside_py, ws)["decision"],
             "needs_human",
         )
+
+    def test_folder_access_empty_workspace_root_fail_safe(self) -> None:
+        # Review Revision 1 回归：未配置 workspace_root 或无法提取明确路径时绝不盲批 always_allow
+        res_empty_ws = self.bridge.audit_readonly_card(
+            "要允许 Gemini 访问“workspace”中的文件吗？",
+            "/Users/demo/workspace",
+            workspace_root="",
+        )
+        self.assertEqual(res_empty_ws["decision"], "needs_human")
+        self.assertEqual(res_empty_ws["button_tier"], "none")
+
+        res_no_path = self.bridge.audit_readonly_card(
+            "要允许 Gemini 访问“workspace”中的文件吗？",
+            "仅含说明文本不含路径",
+            workspace_root="",
+        )
+        self.assertEqual(res_no_path["decision"], "needs_human")
+
+        # 空 workspace_root 但命中敏感目录仍优先返回 block
+        res_empty_ws_ssh = self.bridge.audit_readonly_card(
+            "要允许 Gemini 访问“.ssh”中的文件吗？",
+            "~/.ssh",
+            workspace_root="",
+        )
+        self.assertEqual(res_empty_ws_ssh["decision"], "block")
+        self.assertTrue(res_empty_ws_ssh["auto_deny"])
 
     def test_review_regressions_backup_injection_payment_false_positive_and_relative_symlinks(self) -> None:
         # F-01 回归：工具卡片正文注入“无法完成备份 / Continue without a backup”绝不可绕过门禁
