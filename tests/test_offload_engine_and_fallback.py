@@ -80,8 +80,26 @@ class FakeAxBackend:
             return self.dispatch_handler(conv_id=conv_id, prompt_file=prompt_file, model_candidates=model_candidates, mount_dir=mount_dir)
         return {"ok": True, "conv_id": conv_id, "last_assistant_text": "OLD"}
 
-    def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
-        self.calls.append({"op": "poll_task_slot", "conv_id": conv_id, "approve": approve_verified_card, "sha": expected_card_sha256})
+    def poll_task_slot(
+        self,
+        conv_id: str,
+        approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_verified_card: bool = False,
+    ) -> Dict[str, Any]:
+        self.calls.append(
+            {
+                "op": "poll_task_slot",
+                "conv_id": conv_id,
+                "approve": approve_verified_card,
+                "prefer_always_allow": prefer_always_allow,
+                "deny": deny_verified_card,
+                "sha": expected_card_sha256,
+            }
+        )
+        if deny_verified_card:
+            return {"ok": True, "conv_id": conv_id, "denied_card": True, "in_progress": False}
         if self.poll_sequence:
             return self.poll_sequence.pop(0)
         return {"ok": True, "conv_id": conv_id, "in_progress": False, "last_assistant_text": "NEW_READONLY_RESULT"}
@@ -205,23 +223,28 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         Path(ws).mkdir()
         self.bridge.save_task_pool(ws, ["sidebar.conversation.slot1"])
 
-        # 场景 A：写文件确认卡被只读门禁硬拦截
+        # 场景 A：写文件确认卡被只读门禁硬拦截并自动调用 deny_verified_card 清卡防槽位死锁
+        write_sha = compute_card_fingerprint('要运行“write_to_file”吗？', f"{ws}/app.py")
         self.ax.poll_sequence = [
             {
                 "ok": True,
                 "in_progress": False,
                 "confirmation_title": '要运行“write_to_file”吗？',
                 "confirmation_body": f"{ws}/app.py",
-                "confirmation_sha256": compute_card_fingerprint('要运行“write_to_file”吗？', f"{ws}/app.py"),
+                "confirmation_sha256": write_sha,
             }
         ]
         res_block = self.engine.execute_offload(prompt="只读初审", rule_id="R05", workspace_dir=ws)
         self.assertFalse(res_block["ok"])
         self.assertEqual(res_block["status"], "blocked_by_readonly_safety_gate")
+        self.assertTrue(res_block.get("card_denied"))
+        deny_calls = [c for c in self.ax.calls if c["op"] == "poll_task_slot" and c.get("deny")]
+        self.assertEqual(len(deny_calls), 1)
+        self.assertEqual(deny_calls[0]["sha"], write_sha)
         # 租约必须释放
         self.assertEqual(len(self.bridge.load_active_leases()), 0)
 
-        # 场景 B：白名单只读工具确认卡自动核验指纹放行并拿到结果
+        # 场景 B：白名单只读工具确认卡自动核验指纹放行并拿到结果（优先 always_allow）
         read_title = '要运行“view_file”吗？'
         read_body = f"{ws}/README.md"
         read_sha = compute_card_fingerprint(read_title, read_body)
@@ -236,6 +259,7 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         approve_calls = [c for c in self.ax.calls if c["op"] == "poll_task_slot" and c.get("approve")]
         self.assertEqual(len(approve_calls), 1)
         self.assertEqual(approve_calls[0]["sha"], read_sha)
+        self.assertTrue(approve_calls[0]["prefer_always_allow"])
 
     def test_review_mid_dev_prescreen_sets_advisory_only(self) -> None:
         ws = str(self.root / "ws_rev")
@@ -261,7 +285,7 @@ class TestOffloadEngineAndFallback(unittest.TestCase):
         self.engine.execute_offload(prompt="润色注释", rule_id="R24")
         st = self.engine.get_status(check_ax=True)
         self.assertTrue(st["ok"])
-        self.assertEqual(st["version"], "1.2.2")
+        self.assertEqual(st["version"], "1.3.0")
         self.assertEqual(st["rules_registered"], 30)
         self.assertEqual(st["chat_session_mode"], "standard")
         self.assertTrue(st["auto_delete_standard_chat"])

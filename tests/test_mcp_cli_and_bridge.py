@@ -143,15 +143,15 @@ class TestMcpCliAndBridge(unittest.TestCase):
             Path(ws).mkdir()
             bridge = SubagentsBridge(shared_state_dir=Path(td) / "s", subagents_dir=Path(td) / "none")
 
-            # 危险命令、支付卡片、敏感凭证路径、系统目录、写工具、run_python 均必须拦截（不盲批放行）
+            # 危险命令、支付卡片、敏感凭证路径、系统目录、写工具与写/危险 run_python 均必须拦截，纯只读 run_python 放行
             self.assertEqual(bridge.audit_readonly_card('要运行“run_shell_command”吗？', "sudo rm -rf /", ws)["decision"], "block")
             self.assertEqual(bridge.audit_readonly_card("Google Pay Check out", "确认购买授权", ws)["decision"], "block")
             self.assertEqual(bridge.audit_readonly_card('要运行“view_file”吗？', "/Users/demo/.ssh/id_rsa", ws)["decision"], "block")
             self.assertEqual(bridge.audit_readonly_card('要运行“view_file”吗？', "/System/Library/CoreServices", ws)["decision"], "block")
             self.assertEqual(bridge.audit_readonly_card('要运行“write_to_file”吗？', f"{ws}/a.py", ws)["decision"], "block")
-            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "open('app.py','w').write('pwn')", ws)["decision"], "needs_human")
-            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "import os; os.system('id')", ws)["decision"], "needs_human")
-            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "import json, math; print(math.sqrt(4))", ws)["decision"], "needs_human")
+            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "open('app.py','w').write('pwn')", ws)["decision"], "block")
+            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "import os; os.system('id')", ws)["decision"], "block")
+            self.assertEqual(bridge.audit_readonly_card('要运行“run_python”吗？', "import json, math; print(math.sqrt(4))", ws)["decision"], "allow")
             self.assertEqual(bridge.audit_readonly_card('要运行“view_file”吗？', "", ws)["decision"], "needs_human")
             self.assertEqual(bridge.audit_readonly_card('要运行“view_file”吗？', f"{ws}/doc.md", ws)["decision"], "allow")
 
@@ -299,14 +299,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             bundled.write_text("#!/bin/sh\necho bundled\n", encoding="utf-8")
             bundled.chmod(0o755)
 
-            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.2.2）必须自动回退 bundled
+            # 1. 旧版 gemini-ax-subagent（缺少新子命令或版本 < 1.3.0）必须自动回退 bundled
             old_sub = root / "old-subagents"
             (old_sub / "bin").mkdir(parents=True)
             (old_sub / "lib").mkdir(parents=True)
             (old_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             old_bin = old_sub / "bin" / "gemini-ax-subagent"
             old_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.1\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.2\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -318,14 +318,14 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertEqual(src_old, "bundled_offload")
             self.assertEqual(chosen_old, bundled)
 
-            # 2. 新版升级后 gemini-ax-subagent（>= 1.2.2 且含全部 6 项必需子命令）必须优先共享复用
+            # 2. 新版升级后 gemini-ax-subagent（>= 1.3.0 且含全部 6 项必需子命令）必须优先共享复用
             new_sub = root / "new-subagents"
             (new_sub / "bin").mkdir(parents=True)
             (new_sub / "lib").mkdir(parents=True)
             (new_sub / "plugin.json").write_text('{"name":"gemini-app-subagents"}', encoding="utf-8")
             new_bin = new_sub / "bin" / "gemini-ax-subagent"
             new_bin.write_text(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.2.2\"}'; exit 0; fi\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{\"version\":\"1.3.0\"}'; exit 0; fi\n"
                 "echo 'usage: check run-temp-chat run-deep-research run-canvas dispatch-task-slot poll-task-slot test-model-match'\n",
                 encoding="utf-8",
             )
@@ -486,6 +486,27 @@ class TestMcpCliAndBridge(unittest.TestCase):
             self.assertTrue(r_disp["ok"])
             self.assertIn("--mount-dir", r_disp["args"])
             self.assertIn(str(root), r_disp["args"])
+
+            r_approve_always = backend.poll_task_slot(
+                conv_id="sidebar.conversation.slot_x",
+                approve_verified_card=True,
+                expected_card_sha256="abc123",
+                prefer_always_allow=True,
+            )
+            self.assertTrue(r_approve_always["ok"])
+            self.assertIn("--approve-verified-card", r_approve_always["args"])
+            self.assertIn("--prefer-always-allow", r_approve_always["args"])
+            self.assertIn("abc123", r_approve_always["args"])
+
+            r_deny = backend.poll_task_slot(
+                conv_id="sidebar.conversation.slot_x",
+                deny_verified_card=True,
+                expected_card_sha256="deadbeef",
+            )
+            self.assertTrue(r_deny["ok"])
+            self.assertIn("--deny-card", r_deny["args"])
+            self.assertIn("deadbeef", r_deny["args"])
+            self.assertNotIn("--approve-verified-card", r_deny["args"])
 
     def test_subagents_bridge_evict_task_slot(self) -> None:
         with tempfile.TemporaryDirectory() as td:

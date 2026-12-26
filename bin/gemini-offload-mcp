@@ -27,7 +27,7 @@ from lib.router import classify_task, evaluate_deep_research_boundary, evaluate_
 from lib.schema_cleaner import sanitize_tools, validate_mcp_tools_schema  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "gemini-app-offload", "version": "1.2.2"}
+SERVER_INFO = {"name": "gemini-app-offload", "version": "1.3.0"}
 
 RAW_TOOLS: List[Dict[str, Any]] = [
     {
