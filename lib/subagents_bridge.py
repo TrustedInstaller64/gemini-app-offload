@@ -120,111 +120,104 @@ _FIND_WRITE_FLAGS = {
 
 _SHELL_WRAPPER_EXECUTABLES = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
 
-_PYTHON_BLOCKED_MODULES = {
-    "subprocess",
-    "socket",
-    "urllib",
-    "http",
-    "ctypes",
-    "cffi",
-    "multiprocessing",
-    "pty",
-    "fcntl",
-    "signal",
-    "webbrowser",
-    "ftplib",
-    "smtplib",
-    "poplib",
-    "imaplib",
-    "telnetlib",
-    "xmlrpc",
-    "requests",
-    "httpx",
-    "aiohttp",
-    "paramiko",
-    "importlib",
-    "runpy",
-    "code",
-    "builtins",
-    "pickle",
-    "marshal",
-    "shelve",
-}
-
-_PYTHON_BLOCKED_BUILTINS = {"eval", "exec", "compile", "__import__", "breakpoint", "setattr", "delattr"}
-
-_PYTHON_BLOCKED_OS_ATTRS = {
-    "system",
-    "popen",
-    "fork",
-    "forkpty",
-    "kill",
-    "killpg",
-    "remove",
-    "unlink",
-    "rmdir",
-    "removedirs",
-    "rename",
-    "renames",
-    "replace",
-    "chmod",
-    "fchmod",
-    "lchmod",
-    "chown",
-    "fchown",
-    "lchown",
-    "link",
-    "symlink",
-    "mkdir",
-    "makedirs",
-    "mknod",
-    "mkfifo",
-    "truncate",
-    "ftruncate",
-    "putenv",
-    "unsetenv",
-    "chdir",
-    "fchdir",
-    "chroot",
-    "open",
-    "fdopen",
-    "write",
-    "pwrite",
-    "writev",
-    "startfile",
-    "posix_spawn",
-    "posix_spawnp",
-    "execl",
-    "execle",
-    "execlp",
-    "execlpe",
-    "execv",
-    "execve",
-    "execvp",
-    "execvpe",
-    "spawnl",
-    "spawnle",
-    "spawnlp",
-    "spawnlpe",
-    "spawnv",
-    "spawnve",
-    "spawnvp",
-    "spawnvpe",
-}
-
-_PYTHON_BLOCKED_SHUTIL_ATTRS = {
-    "rmtree",
-    "move",
+_PYTHON_READONLY_ALLOWED_MODULES = {
+    "json",
+    "csv",
+    "re",
+    "collections",
+    "math",
+    "statistics",
+    "itertools",
+    "functools",
+    "datetime",
+    "decimal",
+    "fractions",
+    "pathlib",
+    "typing",
+    "dataclasses",
+    "string",
+    "textwrap",
+    "hashlib",
+    "base64",
+    "unicodedata",
+    "heapq",
+    "bisect",
+    "operator",
+    "pprint",
+    "difflib",
+    "enum",
     "copy",
-    "copy2",
-    "copyfile",
-    "copyfileobj",
-    "copytree",
-    "copymode",
-    "copystat",
-    "chown",
-    "make_archive",
-    "unpack_archive",
+    "time",
+    "calendar",
+    "uuid",
+    "html",
+    "tomllib",
+    "io",
+    "os",
+}
+
+_PYTHON_SAFE_OS_ATTRS = {
+    "path",
+    "listdir",
+    "scandir",
+    "walk",
+    "stat",
+    "lstat",
+    "getcwd",
+    "sep",
+    "linesep",
+    "altsep",
+    "extsep",
+    "pathsep",
+    "curdir",
+    "pardir",
+}
+
+_PYTHON_SAFE_OS_PATH_ATTRS = {
+    "join",
+    "basename",
+    "dirname",
+    "abspath",
+    "realpath",
+    "normpath",
+    "exists",
+    "isfile",
+    "isdir",
+    "islink",
+    "splitext",
+    "split",
+    "getsize",
+    "relpath",
+    "commonpath",
+    "commonprefix",
+    "sep",
+    "altsep",
+    "extsep",
+}
+
+_PYTHON_SAFE_IO_ATTRS = {"StringIO", "BytesIO"}
+
+_PYTHON_BLOCKED_NAMES = {
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "breakpoint",
+    "setattr",
+    "delattr",
+    "getattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "memoryview",
+    "super",
+    "object",
+    "input",
+    "help",
+    "__builtins__",
+    "__loader__",
+    "__spec__",
 }
 
 _PYTHON_BLOCKED_WRITE_METHODS = {
@@ -242,23 +235,6 @@ _PYTHON_BLOCKED_WRITE_METHODS = {
     "lchmod",
     "symlink_to",
     "hardlink_to",
-}
-
-_PYTHON_BLOCKED_DUNDER_ATTRS = {
-    "__builtins__",
-    "__import__",
-    "__subclasses__",
-    "__globals__",
-    "__code__",
-    "__loader__",
-    "__spec__",
-}
-
-_PYTHON_BLOCKED_DUNDER_NAMES = {
-    "__builtins__",
-    "__import__",
-    "__loader__",
-    "__spec__",
 }
 
 _PYTHON_SENSITIVE_DOTNAMES = {
@@ -317,7 +293,7 @@ _OUTBOUND_MESSAGE_RE = re.compile(
 )
 
 _PAYMENT_CHECKOUT_RE = re.compile(
-    r"google\s+(?:pay|wallet)|check\s*out|结账|购买授权",
+    r"google\s+(?:pay|wallet)|\bcheck\s+out\b|结账|购买授权",
     re.IGNORECASE,
 )
 
@@ -810,7 +786,14 @@ class SubagentsBridge:
             return ("ok", "")
 
         real_ws = os.path.realpath(os.path.expanduser(workspace_root))
-        if cand.startswith("../") or "/../" in cand or cand.endswith("/..") or cand == "..":
+        if (
+            cand.startswith("../")
+            or "/../" in cand
+            or cand.endswith("/..")
+            or cand == ".."
+            or cand.startswith("./")
+            or cand == "."
+        ):
             resolved_rel = (
                 os.path.realpath(os.path.join(real_ws, cand))
                 if not cand.startswith("/")
@@ -818,9 +801,9 @@ class SubagentsBridge:
             )
             hit_rel = cls._is_protected_real_path(resolved_rel)
             if hit_rel:
-                return ("block", f"相对路径穿越命中受保护目录（{hit_rel}）: {cand}")
+                return ("block", f"相对路径穿越或符号链接命中受保护目录（{hit_rel}）: {cand} -> {resolved_rel}")
             if not (resolved_rel == real_ws or resolved_rel.startswith(real_ws.rstrip("/") + "/")):
-                return ("needs_human", f"相对路径穿越 {cand} 超出只读授权工作区 {real_ws}")
+                return ("needs_human", f"相对路径或符号链接 {cand}（真实路径 {resolved_rel}）超出只读授权工作区 {real_ws}")
             return ("ok", "")
 
         if cand.startswith("/"):
@@ -831,6 +814,17 @@ class SubagentsBridge:
             if not (cand_real == real_ws or cand_real.startswith(real_ws.rstrip("/") + "/")):
                 return ("needs_human", f"目标路径 {cand}（真实路径 {cand_real}）超出只读授权工作区 {real_ws}")
             return ("ok", "")
+
+        # 对工作区内实际存在的裸相对路径（例如符号链接 link_out.txt）也按 realpath 核验，防止越界逃逸
+        if os.path.isdir(real_ws) and not any(ch.isspace() for ch in cand):
+            joined_rel = os.path.join(real_ws, cand)
+            if os.path.lexists(joined_rel):
+                resolved_bare = os.path.realpath(joined_rel)
+                hit_bare = cls._is_protected_real_path(resolved_bare)
+                if hit_bare:
+                    return ("block", f"工作区相对路径符号链接命中受保护目录（{hit_bare}）: {cand} -> {resolved_bare}")
+                if not (resolved_bare == real_ws or resolved_bare.startswith(real_ws.rstrip("/") + "/")):
+                    return ("needs_human", f"工作区相对路径符号链接 {cand}（真实路径 {resolved_bare}）超出只读授权工作区 {real_ws}")
 
         return ("ok", "")
 
@@ -1041,13 +1035,23 @@ class SubagentsBridge:
                                 "matched_rule": "readonly_shell_block:find_exec_danger",
                             }
 
-        # 检查路径越界 / 敏感路径（覆盖重定向目标与所有参数）
+        # 检查路径越界 / 敏感路径（覆盖重定向目标、./ 与工作区内裸相对符号链接及所有参数）
         outside_reason = ""
+        real_ws_shell = os.path.realpath(os.path.expanduser(workspace_root)) if workspace_root else ""
+        ws_exists_shell = bool(real_ws_shell and os.path.isdir(real_ws_shell))
         for tok in tokens:
             if tok in ("|", "&&", "||", ";", "&", "\n", ">", ">>", "<", "2>", "2>&1"):
                 continue
             cand = tok.split("=", 1)[1] if (tok.startswith("--") and "=" in tok) else tok
-            if cand.startswith(("/", "~/", "../", "./")) or cand in ("~", "..") or "/../" in cand:
+            is_explicit_path = cand.startswith(("/", "~/", "../", "./")) or cand in ("~", "..", ".") or "/../" in cand
+            is_existing_rel = (
+                ws_exists_shell
+                and not is_explicit_path
+                and not cand.startswith("-")
+                and not any(ch.isspace() for ch in cand)
+                and os.path.lexists(os.path.join(real_ws_shell, cand))
+            )
+            if is_explicit_path or is_existing_rel:
                 status, reason = cls._check_path_against_workspace(cand, workspace_root)
                 if status == "block":
                     return {
@@ -1253,7 +1257,7 @@ class SubagentsBridge:
 
     @classmethod
     def _audit_readonly_python_code(cls, code: str, workspace_root: str = "") -> Dict[str, Any]:
-        """基于 Python ast.parse() 的 run_python 静态只读审计器。"""
+        """基于 Python ast.parse() 的 run_python 静态只读审计器（严格模块白名单 + 反别名/反反射校验）。"""
         src = (code or "").strip()
         if not src:
             return {
@@ -1308,7 +1312,14 @@ class SubagentsBridge:
         def _is_path_expr(node: ast.AST) -> bool:
             if _is_path_ctor(node):
                 return True
-            if isinstance(node, ast.Name) and node.id in path_vars:
+            if isinstance(node, ast.Name):
+                if node.id in path_vars or node.id in ("Path", "PosixPath", "PurePath", "PurePosixPath"):
+                    return True
+                if node.id in imported_symbols:
+                    mod, sym = imported_symbols[node.id]
+                    if mod == "pathlib" and sym.endswith("Path"):
+                        return True
+            if isinstance(node, ast.Attribute) and node.attr.endswith("Path"):
                 return True
             if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
                 return _is_path_expr(node.left)
@@ -1316,190 +1327,211 @@ class SubagentsBridge:
                 return _is_path_expr(node.value)
             return False
 
-        # 第一遍：收集导入映射与 Path 变量，同时拦截黑名单模块
+        # 第一遍：严格模块白名单校验并收集导入映射与 Path 变量
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
-                    if top in _PYTHON_BLOCKED_MODULES:
+                    if top not in _PYTHON_READONLY_ALLOWED_MODULES:
                         return _block(
-                            f"readonly_python_blocked_module:{top}",
-                            f"run_python 禁止导入高危/网络/系统执行模块 {alias.name}",
+                            f"readonly_python_disallowed_module:{top}",
+                            f"run_python 禁止导入非只读白名单模块 {alias.name}",
+                        )
+                    if alias.name.startswith("os.") and alias.name != "os.path":
+                        return _block(
+                            f"readonly_python_disallowed_module:{alias.name}",
+                            f"run_python 禁止导入受限子模块 {alias.name}",
                         )
                     local_name = alias.asname or top
                     imported_modules[local_name] = alias.name
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 top = mod.split(".")[0] if mod else ""
-                if top in _PYTHON_BLOCKED_MODULES:
+                if not mod or node.level > 0 or top not in _PYTHON_READONLY_ALLOWED_MODULES:
                     return _block(
-                        f"readonly_python_blocked_module:{top}",
-                        f"run_python 禁止从高危/网络/系统模块 {mod} 导入符号",
+                        f"readonly_python_disallowed_module:{mod or 'relative'}",
+                        f"run_python 禁止从非只读白名单模块 {mod or '(relative)'} 导入符号",
+                    )
+                if mod.startswith("os.") and mod != "os.path":
+                    return _block(
+                        f"readonly_python_disallowed_module:{mod}",
+                        f"run_python 禁止从受限子模块 {mod} 导入符号",
                     )
                 for alias in node.names:
-                    if alias.name == "*" and top in ("os", "shutil", "io", "pathlib", "sys"):
+                    if alias.name == "*":
                         return _block(
                             f"readonly_python_wildcard_import:{top}",
                             f"run_python 禁止通配符导入模块 {mod}",
                         )
-                    local_name = alias.asname or alias.name
-                    if top == "os" and alias.name in _PYTHON_BLOCKED_OS_ATTRS:
+                    if mod == "os" and alias.name not in _PYTHON_SAFE_OS_ATTRS:
                         return _block(
                             f"readonly_python_blocked_os:{alias.name}",
-                            f"run_python 禁止导入 os 写删/执行接口 {alias.name}",
+                            f"run_python 禁止从 os 导入非只读接口 {alias.name}",
                         )
-                    if top == "shutil" and alias.name in _PYTHON_BLOCKED_SHUTIL_ATTRS:
+                    if mod == "os.path" and alias.name not in _PYTHON_SAFE_OS_PATH_ATTRS:
                         return _block(
-                            f"readonly_python_blocked_shutil:{alias.name}",
-                            f"run_python 禁止导入 shutil 写删/移动接口 {alias.name}",
+                            f"readonly_python_blocked_os_path:{alias.name}",
+                            f"run_python 禁止从 os.path 导入受限接口 {alias.name}",
                         )
-                    imported_symbols[local_name] = (top, alias.name)
+                    if mod == "io" and alias.name not in _PYTHON_SAFE_IO_ATTRS:
+                        return _block(
+                            f"readonly_python_blocked_io:{alias.name}",
+                            f"run_python 禁止从 io 导入受限接口 {alias.name}",
+                        )
+                    local_name = alias.asname or alias.name
+                    imported_symbols[local_name] = (mod, alias.name)
             elif isinstance(node, ast.Assign):
                 if _is_path_expr(node.value):
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             path_vars.add(target.id)
 
-        # 第二遍：校验调用、属性访问、环境变量篡改与字符串路径
+        # 第二遍：预验直接调用（open / .open / str.replace / 1-arg type），并收集受限模块安全属性访问位置
+        verified_open_name_nodes: set[int] = set()
+        verified_open_attr_nodes: set[int] = set()
+        verified_str_replace_attr_nodes: set[int] = set()
+        verified_type1_name_nodes: set[int] = set()
+        safe_restricted_mod_nodes: set[int] = set()
+
+        def _validate_open_mode(call_node: ast.Call, positional_mode_idx: int) -> Optional[Dict[str, Any]]:
+            mode_node: Optional[ast.AST] = (
+                call_node.args[positional_mode_idx] if len(call_node.args) > positional_mode_idx else None
+            )
+            for kw in call_node.keywords:
+                if kw.arg is None:
+                    return _block("readonly_python_dynamic_open_kwargs", "run_python 禁止对 open() 使用 **kwargs 动态传参")
+                if kw.arg == "mode":
+                    mode_node = kw.value
+            if any(isinstance(a, ast.Starred) for a in call_node.args):
+                return _block("readonly_python_dynamic_open_args", "run_python 禁止对 open() 使用 *args 动态传参")
+            if mode_node is not None:
+                if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+                    return _block("readonly_python_dynamic_open_mode", "run_python 禁止使用非常量模式调用 open()")
+                if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                    return _block(
+                        f"readonly_python_write_open:{mode_node.value}",
+                        f"run_python 禁止以写模式 open(..., mode={mode_node.value!r}) 打开文件",
+                    )
+            return None
+
         for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id in _PYTHON_BLOCKED_DUNDER_NAMES:
-                return _block(
-                    f"readonly_python_blocked_dunder:{node.id}",
-                    f"run_python 禁止引用反射/内置逃逸标识 {node.id}",
-                )
-
-            if isinstance(node, ast.Attribute) and node.attr in _PYTHON_BLOCKED_DUNDER_ATTRS:
-                return _block(
-                    f"readonly_python_blocked_dunder:{node.attr}",
-                    f"run_python 禁止访问反射/逃逸属性 {node.attr}",
-                )
-
-            if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                if isinstance(node.value, ast.Attribute) and node.value.attr == "environ":
-                    return _block(
-                        "readonly_python_blocked_os:environ_mutate",
-                        "run_python 禁止修改 os.environ",
-                    )
-                if isinstance(node.value, ast.Name) and imported_symbols.get(node.value.id) == ("os", "environ"):
-                    return _block(
-                        "readonly_python_blocked_os:environ_mutate",
-                        "run_python 禁止修改 os.environ",
-                    )
-
             if isinstance(node, ast.Call):
                 fn = node.func
-                # 直接函数调用检查
                 if isinstance(fn, ast.Name):
-                    fname = fn.id
-                    if fname in _PYTHON_BLOCKED_BUILTINS:
-                        return _block(
-                            f"readonly_python_blocked_builtin:{fname}",
-                            f"run_python 禁止调用高危内置函数 {fname}()",
-                        )
-                    if fname in imported_symbols:
-                        mod, sym = imported_symbols[fname]
-                        if mod == "os" and sym in _PYTHON_BLOCKED_OS_ATTRS:
-                            return _block(
-                                f"readonly_python_blocked_os:{sym}",
-                                f"run_python 禁止调用 os.{sym}()",
-                            )
-                        if mod == "shutil" and sym in _PYTHON_BLOCKED_SHUTIL_ATTRS:
-                            return _block(
-                                f"readonly_python_blocked_shutil:{sym}",
-                                f"run_python 禁止调用 shutil.{sym}()",
-                            )
-                    if fname == "open" or (fname in imported_symbols and imported_symbols[fname][1] == "open"):
-                        mode_node: Optional[ast.AST] = node.args[1] if len(node.args) >= 2 else None
-                        for kw in node.keywords:
-                            if kw.arg == "mode":
-                                mode_node = kw.value
-                                break
-                        if mode_node is not None:
-                            if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
-                                return _block(
-                                    "readonly_python_dynamic_open_mode",
-                                    "run_python 禁止使用非常量模式调用 open()",
-                                )
-                            if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
-                                return _block(
-                                    f"readonly_python_write_open:{mode_node.value}",
-                                    f"run_python 禁止以写模式 open(..., mode={mode_node.value!r}) 打开文件",
-                                )
-                    if fname == "getattr" and node.args:
-                        if isinstance(node.args[0], ast.Name) and (
-                            imported_modules.get(node.args[0].id, "").split(".")[0] in ("os", "shutil", "sys", "builtins")
-                            or node.args[0].id in ("os", "shutil", "sys", "builtins")
-                        ):
-                            return _block(
-                                "readonly_python_blocked_getattr",
-                                "run_python 禁止通过 getattr 动态反射系统模块",
-                            )
-
-                # 属性方法调用检查
+                    if fn.id == "open":
+                        err = _validate_open_mode(node, 1)
+                        if err:
+                            return err
+                        verified_open_name_nodes.add(id(fn))
+                    elif fn.id == "type":
+                        if len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred):
+                            verified_type1_name_nodes.add(id(fn))
+                        else:
+                            return _block("readonly_python_blocked_type", "run_python 仅允许单参 type(obj)，禁止动态建类")
                 elif isinstance(fn, ast.Attribute):
-                    attr = fn.attr
-                    if attr in _PYTHON_BLOCKED_BUILTINS:
-                        return _block(
-                            f"readonly_python_blocked_builtin:{attr}",
-                            f"run_python 禁止调用高危接口 .{attr}()",
-                        )
-                    if isinstance(fn.value, ast.Name):
-                        mod_full = imported_modules.get(fn.value.id, fn.value.id)
-                        mod_top = mod_full.split(".")[0]
-                        if mod_top in _PYTHON_BLOCKED_MODULES:
-                            return _block(
-                                f"readonly_python_blocked_module:{mod_top}",
-                                f"run_python 禁止调用受限模块 {mod_top}.{attr}()",
-                            )
-                        if mod_top == "os" and attr in _PYTHON_BLOCKED_OS_ATTRS:
-                            return _block(
-                                f"readonly_python_blocked_os:{attr}",
-                                f"run_python 禁止调用 os.{attr}()",
-                            )
-                        if mod_top == "shutil" and attr in _PYTHON_BLOCKED_SHUTIL_ATTRS:
-                            return _block(
-                                f"readonly_python_blocked_shutil:{attr}",
-                                f"run_python 禁止调用 shutil.{attr}()",
-                            )
-
-                    if attr in _PYTHON_BLOCKED_WRITE_METHODS:
-                        return _block(
-                            f"readonly_python_write_method:{attr}",
-                            f"run_python 禁止调用文件写删修改方法 .{attr}()",
-                        )
-
-                    if attr == "replace":
-                        # 区分 Path.replace(target)（1 个位置参数或明确 Path 接收者）与 str.replace(old, new)
-                        if _is_path_expr(fn.value) or (len(node.args) == 1 and not node.keywords):
+                    if fn.attr == "open":
+                        err = _validate_open_mode(node, 0)
+                        if err:
+                            return err
+                        verified_open_attr_nodes.add(id(fn))
+                    elif fn.attr == "replace":
+                        if not _is_path_expr(fn.value) and len(node.args) >= 2 and not node.keywords:
+                            verified_str_replace_attr_nodes.add(id(fn))
+                        else:
                             return _block(
                                 "readonly_python_write_method:replace",
                                 "run_python 禁止调用 Path.replace() 修改文件系统",
                             )
+                    elif fn.attr == "home" and _is_path_expr(fn.value):
+                        if not outside_reason:
+                            outside_reason = "run_python 调用 Path.home() 涉及工作区外用户主目录，转人工确认"
 
-                    if attr == "open":
-                        is_mod_open = isinstance(fn.value, ast.Name) and imported_modules.get(fn.value.id, fn.value.id).split(".")[0] in ("io", "codecs", "gzip", "bz2", "lzma")
-                        mode_node = (
-                            (node.args[1] if len(node.args) >= 2 else None)
-                            if is_mod_open
-                            else (node.args[0] if len(node.args) >= 1 else None)
+            if isinstance(node, ast.Attribute):
+                # 所有双下划线反射/魔术属性一律阻断（彻底消除 __class__.__bases__.__subclasses__ 逃逸链）
+                if node.attr.startswith("__") and node.attr.endswith("__"):
+                    return _block(
+                        f"readonly_python_blocked_dunder:{node.attr}",
+                        f"run_python 禁止访问反射/魔术属性 {node.attr}",
+                    )
+                if node.attr in _PYTHON_BLOCKED_NAMES:
+                    return _block(
+                        f"readonly_python_blocked_attr:{node.attr}",
+                        f"run_python 禁止引用高危属性 .{node.attr}",
+                    )
+                if node.attr in _PYTHON_BLOCKED_WRITE_METHODS:
+                    return _block(
+                        f"readonly_python_write_method:{node.attr}",
+                        f"run_python 禁止引用文件写删修改方法 .{node.attr}",
+                    )
+                if node.attr == "open" and id(node) not in verified_open_attr_nodes:
+                    return _block(
+                        "readonly_python_aliased_open",
+                        "run_python 禁止将 .open 作为对象赋值/别名传递",
+                    )
+                if node.attr == "replace" and id(node) not in verified_str_replace_attr_nodes:
+                    return _block(
+                        "readonly_python_aliased_replace",
+                        "run_python 禁止将 .replace 作为对象赋值/别名传递或用于 Path 替换",
+                    )
+                # 严格校验受限模块（os / os.path / io）的所有属性访问（含非调用赋值别名）
+                if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+                    mod_full = imported_modules[node.value.id]
+                    if mod_full == "os":
+                        if node.attr not in _PYTHON_SAFE_OS_ATTRS:
+                            return _block(
+                                f"readonly_python_blocked_os:{node.attr}",
+                                f"run_python 禁止访问 os 非只读接口 os.{node.attr}",
+                            )
+                        safe_restricted_mod_nodes.add(id(node.value))
+                    elif mod_full == "os.path":
+                        if node.attr not in _PYTHON_SAFE_OS_PATH_ATTRS:
+                            return _block(
+                                f"readonly_python_blocked_os_path:{node.attr}",
+                                f"run_python 禁止访问 os.path 受限接口 {node.attr}",
+                            )
+                        safe_restricted_mod_nodes.add(id(node.value))
+                    elif mod_full == "io":
+                        if node.attr not in _PYTHON_SAFE_IO_ATTRS:
+                            return _block(
+                                f"readonly_python_blocked_io:{node.attr}",
+                                f"run_python 禁止访问 io 受限接口 io.{node.attr}",
+                            )
+                        safe_restricted_mod_nodes.add(id(node.value))
+                elif isinstance(node.value, ast.Attribute) and node.value.attr == "path":
+                    if isinstance(node.value.value, ast.Name) and imported_modules.get(node.value.value.id) == "os":
+                        if node.attr not in _PYTHON_SAFE_OS_PATH_ATTRS:
+                            return _block(
+                                f"readonly_python_blocked_os_path:{node.attr}",
+                                f"run_python 禁止访问 os.path.{node.attr}",
+                            )
+
+        # 第三遍：校验所有名称引用（封死别名绕过）与字符串字面量路径
+        real_ws_py = os.path.realpath(os.path.expanduser(workspace_root)) if workspace_root else ""
+        ws_exists_py = bool(real_ws_py and os.path.isdir(real_ws_py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if node.id in _PYTHON_BLOCKED_NAMES:
+                    return _block(
+                        f"readonly_python_blocked_name:{node.id}",
+                        f"run_python 禁止引用高危/反射内置标识 {node.id}",
+                    )
+                if node.id == "open" and id(node) not in verified_open_name_nodes:
+                    return _block(
+                        "readonly_python_aliased_open",
+                        "run_python 禁止将 open 作为对象赋值/别名传递",
+                    )
+                if node.id == "type" and id(node) not in verified_type1_name_nodes:
+                    return _block(
+                        "readonly_python_aliased_type",
+                        "run_python 禁止将 type 作为对象赋值/反射传递",
+                    )
+                if node.id in imported_modules and imported_modules[node.id] in ("os", "os.path", "io"):
+                    if id(node) not in safe_restricted_mod_nodes:
+                        return _block(
+                            f"readonly_python_aliased_module:{imported_modules[node.id]}",
+                            f"run_python 禁止将受限模块 {imported_modules[node.id]} 作为变量别名传递",
                         )
-                        for kw in node.keywords:
-                            if kw.arg == "mode":
-                                mode_node = kw.value
-                                break
-                        if mode_node is not None:
-                            if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
-                                return _block(
-                                    "readonly_python_dynamic_open_mode",
-                                    "run_python 禁止使用非常量模式调用 .open()",
-                                )
-                            if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
-                                return _block(
-                                    f"readonly_python_write_open:{mode_node.value}",
-                                    f"run_python 禁止以写模式 .open(mode={mode_node.value!r}) 打开文件",
-                                )
 
-            # 字符串字面量路径检查
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 s = node.value.strip()
                 if not s:
@@ -1515,14 +1547,22 @@ class SubagentsBridge:
                         f"readonly_python_sensitive_path:{sens_hit}",
                         f"run_python 引用敏感凭证或受保护系统路径（{sens_hit}）",
                     )
-                if not s.startswith(("http://", "https://")) and (
-                    s.startswith(("/", "~/", "../")) or s in ("~", "..") or "/../" in s
-                ):
-                    st_p, rsn_p = cls._check_path_against_workspace(s, workspace_root)
-                    if st_p == "block":
-                        return _block("readonly_python_protected_path", rsn_p)
-                    if st_p == "needs_human" and not outside_reason:
-                        outside_reason = rsn_p
+                if not s.startswith(("http://", "https://")):
+                    is_explicit_py_path = (
+                        s.startswith(("/", "~/", "../", "./")) or s in ("~", "..", ".") or "/../" in s
+                    )
+                    is_existing_py_rel = (
+                        ws_exists_py
+                        and not is_explicit_py_path
+                        and not any(ch.isspace() for ch in s)
+                        and os.path.lexists(os.path.join(real_ws_py, s))
+                    )
+                    if is_explicit_py_path or is_existing_py_rel:
+                        st_p, rsn_p = cls._check_path_against_workspace(s, workspace_root)
+                        if st_p == "block":
+                            return _block("readonly_python_protected_path", rsn_p)
+                        if st_p == "needs_human" and not outside_reason:
+                            outside_reason = rsn_p
 
         if outside_reason:
             return {
@@ -1545,7 +1585,7 @@ class SubagentsBridge:
 
     @staticmethod
     def _extract_candidate_paths(body: str, workspace_root: str = "") -> List[str]:
-        """提取确认卡正文中的全部路径（支持含空格工作区路径、相对穿越与 ~/ 路径，忽略 URL 路径段）。"""
+        """提取确认卡正文中的全部路径（支持含空格工作区路径、./ 与 ../ 相对路径及 ~/ 路径，忽略 URL 路径段）。"""
         paths: List[str] = []
         ws_prefixes: List[str] = []
         if workspace_root:
@@ -1562,10 +1602,21 @@ class SubagentsBridge:
                 paths.append(m.group(0).rstrip(".,:;!?）】」』"))
             masked = pat.sub(" ", masked)
 
-        for m in re.finditer(r"(?:~/|\.\./|/[^\s\"'`<>|;,]+)", masked):
+        for m in re.finditer(r"(?:~/[^\s\"'`<>|;,]*|\.\./[^\s\"'`<>|;,]*|\./[^\s\"'`<>|;,]*|/[^\s\"'`<>|;,]+)", masked):
             tok = m.group(0).rstrip(".,:;!?）】」』")
             if tok:
                 paths.append(tok)
+
+        # 若工作区在本地存在，补充识别正文中的裸相对路径（例如符号链接 link_out.txt）
+        if workspace_root:
+            real_ws = os.path.realpath(os.path.expanduser(workspace_root))
+            if os.path.isdir(real_ws):
+                for raw_tok in re.split(r"[\s\"'`<>|;&,]+", masked):
+                    tok = raw_tok.strip().rstrip(".,:;!?）】」』")
+                    if not tok or tok.startswith(("-", "/", "~/", "./", "../")) or "=" in tok:
+                        continue
+                    if os.path.lexists(os.path.join(real_ws, tok)):
+                        paths.append(tok)
         return paths
 
     def audit_readonly_card(
@@ -1593,58 +1644,60 @@ class SubagentsBridge:
 
         tool_name = self._extract_tool_name(title)
 
-        # 1. 外发消息确认（Apple 信息 / Mail）一律阻断并清卡
-        if _OUTBOUND_MESSAGE_RE.search(title):
-            return {
-                "decision": "block",
-                "risk_level": "high",
-                "button_tier": "deny",
-                "auto_deny": True,
-                "reason": "只读分流安全门禁拦截外发消息/邮件确认卡片",
-                "matched_rule": "readonly_hard_block:outbound_message",
-            }
+        # 1~4. 非工具确认卡片/弹窗前置识别（严格限定 not tool_name，防止卡片正文关键字误拦或绕过工具门禁）
+        if not tool_name:
+            # 1. 外发消息确认（Apple 信息 / Mail）一律阻断并清卡
+            if _OUTBOUND_MESSAGE_RE.search(title):
+                return {
+                    "decision": "block",
+                    "risk_level": "high",
+                    "button_tier": "deny",
+                    "auto_deny": True,
+                    "reason": "只读分流安全门禁拦截外发消息/邮件确认卡片",
+                    "matched_rule": "readonly_hard_block:outbound_message",
+                }
 
-        # 2. 支付结账卡片：阻断但静默不触碰（auto_deny=False）
-        if _PAYMENT_CHECKOUT_RE.search(combined):
-            return {
-                "decision": "block",
-                "risk_level": "high",
-                "button_tier": "none",
-                "auto_deny": False,
-                "reason": "只读分流安全门禁拦截支付/结账敏感确认（静默不触碰）",
-                "matched_rule": "readonly_hard_block:payment_checkout",
-            }
+            # 2. 支付结账卡片：阻断但静默不触碰（auto_deny=False）
+            if _PAYMENT_CHECKOUT_RE.search(combined):
+                return {
+                    "decision": "block",
+                    "risk_level": "high",
+                    "button_tier": "none",
+                    "auto_deny": False,
+                    "reason": "只读分流安全门禁拦截支付/结账敏感确认（静默不触碰）",
+                    "matched_rule": "readonly_hard_block:payment_checkout",
+                }
 
-        # 3. 账号身份/2FA 验证与用户 UI 删除/管理确认框：转人工并静默不触碰
-        if _AUTH_2FA_RE.search(combined):
-            return {
-                "decision": "needs_human",
-                "risk_level": "high",
-                "button_tier": "none",
-                "auto_deny": False,
-                "reason": "检测到账号登录/身份验证 2FA 弹窗，交由人工处理",
-                "matched_rule": "readonly_needs_human:auth_2fa",
-            }
-        if _USER_UI_DIALOG_RE.search(title):
-            return {
-                "decision": "needs_human",
-                "risk_level": "medium",
-                "button_tier": "none",
-                "auto_deny": False,
-                "reason": "检测到用户 UI 删除/重置管理确认框，静默不触碰",
-                "matched_rule": "readonly_needs_human:user_ui_dialog",
-            }
+            # 3. 账号身份/2FA 验证与用户 UI 删除/管理确认框：转人工并静默不触碰
+            if _AUTH_2FA_RE.search(combined):
+                return {
+                    "decision": "needs_human",
+                    "risk_level": "high",
+                    "button_tier": "none",
+                    "auto_deny": False,
+                    "reason": "检测到账号登录/身份验证 2FA 弹窗，交由人工处理",
+                    "matched_rule": "readonly_needs_human:auth_2fa",
+                }
+            if _USER_UI_DIALOG_RE.search(title):
+                return {
+                    "decision": "needs_human",
+                    "risk_level": "medium",
+                    "button_tier": "none",
+                    "auto_deny": False,
+                    "reason": "检测到用户 UI 删除/重置管理确认框，静默不触碰",
+                    "matched_rule": "readonly_needs_human:user_ui_dialog",
+                }
 
-        # 4. 精确备份降级确认卡：自动放行（点击“继续”）
-        if _BACKUP_FALLBACK_RE.search(combined):
-            return {
-                "decision": "allow",
-                "risk_level": "low",
-                "button_tier": "continue",
-                "auto_deny": False,
-                "reason": "命中精确备份降级确认卡，自动点击继续",
-                "matched_rule": "readonly_backup_fallback",
-            }
+            # 4. 精确备份降级确认卡：仅限非工具卡标题命中，自动放行（点击“继续”）
+            if _BACKUP_FALLBACK_RE.search(title):
+                return {
+                    "decision": "allow",
+                    "risk_level": "low",
+                    "button_tier": "continue",
+                    "auto_deny": False,
+                    "reason": "命中精确备份降级确认卡，自动点击继续",
+                    "matched_rule": "readonly_backup_fallback",
+                }
 
         # 5. 外层不可绕过的写文件工具硬拦截
         if tool_name in _WRITE_TOOLS and not write_allowed_roots:

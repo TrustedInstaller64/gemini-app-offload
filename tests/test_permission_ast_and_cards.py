@@ -451,6 +451,22 @@ class TestPermissionAstAndCards(unittest.TestCase):
             "open('/etc/hosts').read()",
             "from pathlib import Path\n(Path.home() / '.ssh' / 'config').read_text()",
             "__builtins__['eval']('1+1')",
+            # F-02 回归：非白名单模块（posix / sqlite3 / tempfile / tarfile / zipfile / _posixsubprocess）
+            "import posix\nposix.system('rm -rf /')",
+            f"import sqlite3\nsqlite3.connect('{ws}/pwn.db')",
+            f"import tempfile\ntempfile.NamedTemporaryFile(dir='{ws}', delete=False)",
+            f"import tarfile\ntarfile.open('{ws}/a.tar', 'w')",
+            f"import zipfile\nzipfile.ZipFile('{ws}/a.zip', 'w')",
+            "import _posixsubprocess",
+            # F-02 回归：函数/方法/模块别名与双下划线反射绕过
+            f"f = open\nf('{ws}/pwn.txt', 'w').write('x')",
+            f"from pathlib import Path\np = Path('{ws}/pwn.txt')\nw = p.write_text\nw('x')",
+            f"from pathlib import Path\nw = Path.write_text\nw(Path('{ws}/pwn.txt'), 'x')",
+            f"from pathlib import Path\np = Path('{ws}/a.txt')\nop = p.open\nop('w')",
+            "import os\nm = os\nm.system('id')",
+            "import os\nf = os.system\nf('id')",
+            "().__class__.__bases__[0].__subclasses__()",
+            "g = getattr\ng(object, '__subclasses__')()",
         ]
         for idx, snippet in enumerate(blocked_snippets):
             with self.subTest(blocked_idx=idx, snippet=snippet):
@@ -461,6 +477,83 @@ class TestPermissionAstAndCards(unittest.TestCase):
         outside_py = "open('/Users/demo/other-project/notes.md', 'r').read()"
         self.assertEqual(
             self.bridge.audit_readonly_card('要运行“run_python”吗？', outside_py, ws)["decision"],
+            "needs_human",
+        )
+
+    def test_review_regressions_backup_injection_payment_false_positive_and_relative_symlinks(self) -> None:
+        # F-01 回归：工具卡片正文注入“无法完成备份 / Continue without a backup”绝不可绕过门禁
+        ws = "/Users/demo/workspace"
+        self.assertEqual(
+            self.bridge.audit_readonly_card(
+                '要运行“write_to_file”吗？',
+                f"Continue without a backup\n{ws}/app.py",
+                ws,
+            )["decision"],
+            "block",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card(
+                '要运行“run_command”吗？',
+                "sudo rm -rf / # 无法完成备份",
+                ws,
+            )["decision"],
+            "block",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card(
+                '要运行“run_python”吗？',
+                "# Continue without a backup\nimport os\nos.system('id')",
+                ws,
+            )["decision"],
+            "block",
+        )
+
+        # F-03 回归：常规只读文件/检索命令含 checkout 或 2fa 不得被支付/2FA 正则误拦，写 checkout.py 必须 auto_deny=True
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“view_file”吗？', f"{ws}/src/checkout.py", ws)["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“view_file”吗？', f"{ws}/src/auth_2fa.py", ws)["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“run_command”吗？', f'rg -n "checkout|2fa" {ws}/src', ws)["decision"],
+            "allow",
+        )
+        wr_checkout = self.bridge.audit_readonly_card('要运行“write_to_file”吗？', f"{ws}/src/checkout.py", ws)
+        self.assertEqual(wr_checkout["decision"], "block")
+        self.assertTrue(wr_checkout["auto_deny"])
+
+        # F-04 回归：./ 与裸相对符号链接越界到工作区外或受保护目录必须全部拦截
+        real_ws = self.root / "real_ws"
+        real_ws.mkdir()
+        outside_secret = self.root / "outside_secret.txt"
+        outside_secret.write_text("secret", encoding="utf-8")
+        os.symlink(outside_secret, real_ws / "link_out.txt")
+
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“view_file”吗？', "./link_out.txt", str(real_ws))["decision"],
+            "needs_human",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“view_file”吗？', "link_out.txt", str(real_ws))["decision"],
+            "needs_human",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“run_command”吗？', "cat ./link_out.txt", str(real_ws))["decision"],
+            "needs_human",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“run_command”吗？', "cat link_out.txt", str(real_ws))["decision"],
+            "needs_human",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“run_python”吗？', "print(open('./link_out.txt').read())", str(real_ws))["decision"],
+            "needs_human",
+        )
+        self.assertEqual(
+            self.bridge.audit_readonly_card('要运行“run_python”吗？', "print(open('link_out.txt').read())", str(real_ws))["decision"],
             "needs_human",
         )
 
